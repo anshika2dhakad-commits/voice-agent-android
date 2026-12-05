@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Voice Agent</string>
+    <string name="app_name">Nova</string>
     <string name="accessibility_service_label">Voice Agent Screen Control</string>
     <string name="accessibility_service_description">Allows Voice Agent to read screen elements and perform taps, text input, and navigation on your behalf.</string>
 </resources>
