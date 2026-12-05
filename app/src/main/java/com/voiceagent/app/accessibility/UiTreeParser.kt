@@ -7,15 +7,23 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Traverses an AccessibilityNodeInfo hierarchy and produces a compact JSON array
- * of interactive or readable UI elements while caching node references by temporary ID.
+ * Traverses an AccessibilityNodeInfo hierarchy and produces compact JSON or line-based
+ * representations while caching node references by temporary ID.
  */
 class UiTreeParser {
 
     private data class ParsedCandidate(
         val id: Int,
         val isInteractive: Boolean,
-        val json: JSONObject
+        val typeCode: String,
+        val shortType: String,
+        val text: String,
+        val desc: String,
+        val hint: String,
+        val isClickable: Boolean,
+        val isScrollable: Boolean,
+        val isCheckable: Boolean,
+        val isChecked: Boolean
     )
 
     private val nodeMap = mutableMapOf<Int, AccessibilityNodeInfo>()
@@ -26,24 +34,31 @@ class UiTreeParser {
      * and updates the in-memory ID-to-node map.
      */
     fun parse(rootNode: AccessibilityNodeInfo?): String {
-        clear()
-        if (rootNode == null) {
+        val selected = collectSelectedCandidates(rootNode, maxNodes = MAX_JSON_NODES)
+        if (selected.isEmpty()) {
             return "[]"
         }
 
-        val candidates = mutableListOf<ParsedCandidate>()
-        try {
-            traverse(rootNode, depth = 0, out = candidates)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to parse UI tree", e)
-        }
-
-        val selected = selectTopRelevantNodes(candidates)
         val items = JSONArray()
         for (candidate in selected) {
-            items.put(candidate.json)
+            items.put(candidate.toJsonObject())
         }
         return items.toString()
+    }
+
+    /**
+     * Parses [rootNode] into ultra-compact lines (`id|type|text|desc`), capped at 50 nodes
+     * and 60 chars per field for minimum Gemini latency.
+     */
+    fun parseCompact(rootNode: AccessibilityNodeInfo?): String {
+        val selected = collectSelectedCandidates(rootNode, maxNodes = MAX_COMPACT_NODES)
+        if (selected.isEmpty()) {
+            return ""
+        }
+
+        return selected.joinToString("\n") { candidate ->
+            candidate.toCompactLine()
+        }
     }
 
     /**
@@ -62,6 +77,24 @@ class UiTreeParser {
         nextId = 1
     }
 
+    private fun collectSelectedCandidates(
+        rootNode: AccessibilityNodeInfo?,
+        maxNodes: Int
+    ): List<ParsedCandidate> {
+        clear()
+        if (rootNode == null) {
+            return emptyList()
+        }
+
+        val candidates = mutableListOf<ParsedCandidate>()
+        try {
+            traverse(rootNode, depth = 0, out = candidates)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to parse UI tree", e)
+        }
+        return selectTopRelevantNodes(candidates, maxNodes)
+    }
+
     private fun traverse(
         node: AccessibilityNodeInfo?,
         depth: Int,
@@ -74,9 +107,9 @@ class UiTreeParser {
             return
         }
 
-        val text = node.text?.toString()?.trim().orEmpty()
-        val contentDesc = node.contentDescription?.toString()?.trim().orEmpty()
-        val hint = node.hintText?.toString()?.trim().orEmpty()
+        val text = sanitizeField(node.text?.toString())
+        val contentDesc = sanitizeField(node.contentDescription?.toString())
+        val hint = sanitizeField(node.hintText?.toString())
         val isInteractive = node.isClickable || node.isEditable || node.isScrollable || node.isCheckable
         val hasLabel = text.isNotEmpty() || contentDesc.isNotEmpty() || hint.isNotEmpty()
 
@@ -85,11 +118,20 @@ class UiTreeParser {
             val id = nextId++
             nodeMap[id] = node
             retained = true
+            val (typeCode, shortType) = resolveElementTypes(node)
             out.add(
                 ParsedCandidate(
                     id = id,
                     isInteractive = isInteractive,
-                    json = buildNodeJson(id, node, text, contentDesc, hint)
+                    typeCode = typeCode,
+                    shortType = shortType,
+                    text = text,
+                    desc = contentDesc,
+                    hint = hint,
+                    isClickable = node.isClickable,
+                    isScrollable = node.isScrollable,
+                    isCheckable = node.isCheckable,
+                    isChecked = node.isChecked
                 )
             )
         }
@@ -108,36 +150,95 @@ class UiTreeParser {
         }
     }
 
-    private fun selectTopRelevantNodes(candidates: List<ParsedCandidate>): List<ParsedCandidate> {
-        if (candidates.size <= MAX_OUTPUT_NODES) {
+    private fun selectTopRelevantNodes(
+        candidates: List<ParsedCandidate>,
+        maxNodes: Int
+    ): List<ParsedCandidate> {
+        if (candidates.size <= maxNodes) {
             return candidates
         }
 
-        val interactiveIds = candidates
+        val keptIds = candidates
             .asSequence()
             .filter { it.isInteractive }
-            .take(MAX_OUTPUT_NODES)
+            .take(maxNodes)
             .map { it.id }
             .toMutableSet()
 
-        if (interactiveIds.size < MAX_OUTPUT_NODES) {
-            val remainingSlots = MAX_OUTPUT_NODES - interactiveIds.size
+        if (keptIds.size < maxNodes) {
+            val remainingSlots = maxNodes - keptIds.size
             candidates
                 .asSequence()
                 .filter { !it.isInteractive }
                 .take(remainingSlots)
-                .forEach { interactiveIds.add(it.id) }
+                .forEach { keptIds.add(it.id) }
         }
 
-        val kept = ArrayList<ParsedCandidate>(MAX_OUTPUT_NODES)
+        val kept = ArrayList<ParsedCandidate>(maxNodes)
         for (candidate in candidates) {
-            if (candidate.id in interactiveIds) {
+            if (candidate.id in keptIds) {
                 kept.add(candidate)
             } else {
                 nodeMap.remove(candidate.id)?.let { recycleSafely(it) }
             }
         }
         return kept
+    }
+
+    private fun ParsedCandidate.toJsonObject(): JSONObject {
+        return JSONObject().apply {
+            put("id", id)
+            put("type", typeCode)
+            if (text.isNotEmpty()) {
+                put("text", text.take(MAX_JSON_TEXT_LENGTH))
+            }
+            if (desc.isNotEmpty() && desc != text) {
+                put("desc", desc.take(MAX_JSON_TEXT_LENGTH))
+            }
+            if (hint.isNotEmpty() && hint != text) {
+                put("hint", hint.take(MAX_JSON_TEXT_LENGTH))
+            }
+            if (isClickable && typeCode != "button") {
+                put("clickable", true)
+            }
+            if (isScrollable && typeCode != "scroll") {
+                put("scrollable", true)
+            }
+            if (isCheckable) {
+                put("checked", isChecked)
+            }
+        }
+    }
+
+    private fun ParsedCandidate.toCompactLine(): String {
+        val primary = text.ifEmpty { hint }.take(MAX_COMPACT_TEXT_LENGTH)
+        val secondary = if (desc.isNotEmpty() && desc != primary) {
+            desc.take(MAX_COMPACT_TEXT_LENGTH)
+        } else {
+            ""
+        }
+        return buildString {
+            append(id)
+            append('|')
+            append(shortType)
+            if (primary.isNotEmpty() || secondary.isNotEmpty()) {
+                append('|')
+                append(primary)
+            }
+            if (secondary.isNotEmpty()) {
+                append('|')
+                append(secondary)
+            }
+        }
+    }
+
+    private fun sanitizeField(raw: String?): String {
+        return raw.orEmpty()
+            .replace('\n', ' ')
+            .replace('\r', ' ')
+            .replace('|', ' ')
+            .replace(WHITESPACE_REGEX, " ")
+            .trim()
     }
 
     private fun recycleSafely(node: AccessibilityNodeInfo) {
@@ -152,51 +253,19 @@ class UiTreeParser {
         }
     }
 
-    private fun buildNodeJson(
-        id: Int,
-        node: AccessibilityNodeInfo,
-        text: String,
-        contentDesc: String,
-        hint: String
-    ): JSONObject {
-        val type = resolveElementType(node)
-        return JSONObject().apply {
-            put("id", id)
-            put("type", type)
-            if (text.isNotEmpty()) {
-                put("text", text.take(MAX_TEXT_LENGTH))
-            }
-            if (contentDesc.isNotEmpty() && contentDesc != text) {
-                put("desc", contentDesc.take(MAX_TEXT_LENGTH))
-            }
-            if (hint.isNotEmpty() && hint != text) {
-                put("hint", hint.take(MAX_HINT_LENGTH))
-            }
-            if (node.isClickable && type != "button") {
-                put("clickable", true)
-            }
-            if (node.isScrollable && type != "scroll") {
-                put("scrollable", true)
-            }
-            if (node.isCheckable) {
-                put("checked", node.isChecked)
-            }
-        }
-    }
-
-    private fun resolveElementType(node: AccessibilityNodeInfo): String {
+    private fun resolveElementTypes(node: AccessibilityNodeInfo): Pair<String, String> {
         val className = node.className?.toString().orEmpty()
         return when {
-            node.isEditable || className.endsWith("EditText") -> "input"
+            node.isEditable || className.endsWith("EditText") -> "input" to "in"
             className.endsWith("CheckBox") ||
                 className.endsWith("Switch") ||
                 className.endsWith("ToggleButton") ||
-                node.isCheckable -> "toggle"
+                node.isCheckable -> "toggle" to "tgl"
             className.endsWith("Button") ||
                 className.endsWith("ImageButton") ||
-                node.isClickable -> "button"
-            node.isScrollable -> "scroll"
-            else -> "text"
+                node.isClickable -> "button" to "btn"
+            node.isScrollable -> "scroll" to "scr"
+            else -> "text" to "txt"
         }
     }
 
@@ -204,8 +273,10 @@ class UiTreeParser {
         private const val TAG = "VoiceAgent"
         private const val MAX_DEPTH = 50
         private const val MAX_SCAN_NODES = 160
-        private const val MAX_OUTPUT_NODES = 60
-        private const val MAX_TEXT_LENGTH = 80
-        private const val MAX_HINT_LENGTH = 80
+        private const val MAX_JSON_NODES = 60
+        private const val MAX_JSON_TEXT_LENGTH = 80
+        private const val MAX_COMPACT_NODES = 50
+        private const val MAX_COMPACT_TEXT_LENGTH = 60
+        private val WHITESPACE_REGEX = Regex("\\s+")
     }
 }

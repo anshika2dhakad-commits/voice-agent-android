@@ -26,14 +26,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,6 +58,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voiceagent.app.accessibility.AgentAccessibilityService
 import com.voiceagent.app.brain.AgentController
 import com.voiceagent.app.voice.FloatingOverlayService
+import com.voiceagent.app.voice.WakeModelState
+import com.voiceagent.app.voice.WakeWordManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -98,6 +103,15 @@ private fun VoiceAgentScreen(agentController: AgentController) {
 
     var apiKey by remember { mutableStateOf(prefs.getString(KEY_API_KEY, "").orEmpty()) }
     var showApiKey by remember { mutableStateOf(false) }
+    var customWakeWord by remember {
+        mutableStateOf(
+            prefs.getString(KEY_CUSTOM_WAKE_WORD, DEFAULT_WAKE_WORD).orEmpty()
+                .ifBlank { DEFAULT_WAKE_WORD }
+        )
+    }
+    var wakeWordEnabled by remember {
+        mutableStateOf(prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false))
+    }
     var commandText by remember { mutableStateOf("") }
     var replyText by remember { mutableStateOf("") }
 
@@ -106,6 +120,8 @@ private fun VoiceAgentScreen(agentController: AgentController) {
 
     val agentState by agentController.uiState.collectAsStateWithLifecycle()
     val isOverlayRunning by FloatingOverlayService.isRunning.collectAsStateWithLifecycle()
+    val wakeModelState by WakeWordManager.modelState.collectAsStateWithLifecycle()
+    val isModelReadyOnDisk = remember(wakeModelState) { WakeWordManager.isModelReady(context) }
 
     val micLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -142,6 +158,13 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(customWakeWord, wakeWordEnabled, isOverlayRunning) {
+        if (wakeWordEnabled && isOverlayRunning) {
+            delay(600L)
+            FloatingOverlayService.refreshWakeWord(context)
         }
     }
 
@@ -223,6 +246,87 @@ private fun VoiceAgentScreen(agentController: AgentController) {
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(text = if (isOverlayRunning) "Stop Assistant" else "Start Assistant")
+        }
+
+        HorizontalDivider()
+
+        OutlinedTextField(
+            value = customWakeWord,
+            onValueChange = { updated ->
+                customWakeWord = updated
+                val toSave = updated.trim().ifBlank { DEFAULT_WAKE_WORD }
+                prefs.edit().putString(KEY_CUSTOM_WAKE_WORD, toSave).apply()
+            },
+            label = { Text("Custom Wake Word") },
+            placeholder = { Text(DEFAULT_WAKE_WORD) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Always-On Wake Word",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = when (val state = wakeModelState) {
+                        is WakeModelState.Downloading ->
+                            "Downloading offline voice model (${state.progressPercent}%)..."
+                        WakeModelState.Extracting ->
+                            "Unpacking offline voice model..."
+                        is WakeModelState.Error ->
+                            "Model error: ${state.message}"
+                        WakeModelState.Ready ->
+                            "Offline model ready (0 API cost)"
+                        WakeModelState.Idle ->
+                            if (isModelReadyOnDisk) "Offline model ready (0 API cost)"
+                            else "Downloads ~36 MB model on first enable"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = wakeWordEnabled,
+                enabled = hasMicPermission,
+                onCheckedChange = { checked ->
+                    wakeWordEnabled = checked
+                    prefs.edit().putBoolean(KEY_WAKE_WORD_ENABLED, checked).apply()
+                    if (checked) {
+                        if (!WakeWordManager.isModelReady(context)) {
+                            scope.launch(Dispatchers.IO) {
+                                val ok = WakeWordManager.ensureModelDownloaded(context)
+                                if (ok) {
+                                    FloatingOverlayService.refreshWakeWord(context)
+                                }
+                            }
+                        } else {
+                            FloatingOverlayService.refreshWakeWord(context)
+                        }
+                    } else {
+                        FloatingOverlayService.refreshWakeWord(context)
+                    }
+                }
+            )
+        }
+
+        when (val state = wakeModelState) {
+            is WakeModelState.Downloading -> {
+                LinearProgressIndicator(
+                    progress = { state.progressPercent / 100f },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            WakeModelState.Extracting -> {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            else -> Unit
         }
 
         HorizontalDivider()
@@ -511,3 +615,6 @@ private fun isAccessibilityServiceEnabled(context: Context): Boolean {
 private const val TAG = "VoiceAgent"
 private const val PREFS_NAME = "voice_agent_prefs"
 private const val KEY_API_KEY = "gemini_api_key"
+private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
+private const val KEY_CUSTOM_WAKE_WORD = "custom_wake_word"
+private const val DEFAULT_WAKE_WORD = "hey nova"

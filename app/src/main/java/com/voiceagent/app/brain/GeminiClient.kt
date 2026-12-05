@@ -43,12 +43,12 @@ class GeminiClient {
             return GeminiResult.Error("Gemini API key is empty.")
         }
 
-        val payload = buildRequestPayload(systemPrompt, userPrompt)
         var lastFailure = "Unknown error"
 
         for (model in models) {
             currentCoroutineContext().ensureActive()
 
+            val payload = buildRequestPayload(model, systemPrompt, userPrompt)
             val url = "$BASE_URL/$model:generateContent"
             val request = Request.Builder()
                 .url(url)
@@ -105,7 +105,11 @@ class GeminiClient {
         return GeminiResult.Error("All models failed ($lastFailure)")
     }
 
-    private fun buildRequestPayload(systemPrompt: String, userPrompt: String): String {
+    private fun buildRequestPayload(
+        model: String,
+        systemPrompt: String,
+        userPrompt: String
+    ): String {
         val systemInstruction = JSONObject().put(
             "parts",
             JSONArray().put(JSONObject().put("text", systemPrompt))
@@ -113,10 +117,18 @@ class GeminiClient {
         val userContent = JSONObject()
             .put("role", "user")
             .put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
+
+        val thinkingLevel = when (model) {
+            "gemini-3.5-flash-lite", "gemini-3.1-flash-lite" -> "MINIMAL"
+            else -> "LOW"
+        }
+        val thinkingConfig = JSONObject().put("thinkingLevel", thinkingLevel)
+
         val generationConfig = JSONObject()
             .put("responseMimeType", "application/json")
             .put("temperature", 0.1)
             .put("maxOutputTokens", MAX_OUTPUT_TOKENS)
+            .put("thinkingConfig", thinkingConfig)
 
         return JSONObject()
             .put("systemInstruction", systemInstruction)
@@ -168,7 +180,7 @@ class GeminiClient {
         private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
         private const val HTTP_SERVICE_UNAVAILABLE = 503
         private const val BACKOFF_503_DELAY_MS = 1000L
-        private const val MAX_OUTPUT_TOKENS = 160
+        private const val MAX_OUTPUT_TOKENS = 200
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val RETRYABLE_HTTP_CODES = setOf(429, 503, 404)
 

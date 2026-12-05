@@ -2,6 +2,7 @@ package com.voiceagent.app.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
+import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import com.voiceagent.app.safety.SafetyGuard
@@ -17,14 +18,19 @@ class AgentAccessibilityService : AccessibilityService() {
         ActionExecutor(service = this, treeParser = uiTreeParser)
     }
 
+    @Volatile
+    var lastUiChangeTimestamp: Long = 0L
+        private set
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        lastUiChangeTimestamp = SystemClock.elapsedRealtime()
         Log.i(TAG, "AgentAccessibilityService connected")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Screen parsing is triggered on demand via captureScreenJson() to avoid unnecessary work.
+        lastUiChangeTimestamp = SystemClock.elapsedRealtime()
     }
 
     override fun onInterrupt() {
@@ -64,6 +70,31 @@ class AgentAccessibilityService : AccessibilityService() {
      * Returns true if the foreground app is a blocked financial, UPI, or password-manager screen.
      */
     fun isBlockedScreen(): Boolean = SafetyGuard.isBlockedPackage(getForegroundPackage())
+
+    /**
+     * Captures the currently active window UI hierarchy in ultra-compact `id|type|text|desc` format.
+     * Refuses to scrape if the active package is blocked by [SafetyGuard].
+     */
+    fun captureCompactScreen(): String {
+        return try {
+            val root = rootInActiveWindow
+            if (root == null) {
+                uiTreeParser.clear()
+                Log.w(TAG, "captureCompactScreen: rootInActiveWindow is null")
+                ""
+            } else if (SafetyGuard.isBlockedPackage(root.packageName?.toString())) {
+                uiTreeParser.clear()
+                Log.w(TAG, "captureCompactScreen blocked for sensitive package: ${root.packageName}")
+                ""
+            } else {
+                uiTreeParser.parseCompact(root)
+            }
+        } catch (e: Exception) {
+            uiTreeParser.clear()
+            Log.e(TAG, "captureCompactScreen failed", e)
+            ""
+        }
+    }
 
     /**
      * Captures the currently active window UI hierarchy as a compact JSON array string.

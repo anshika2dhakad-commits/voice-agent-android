@@ -18,52 +18,53 @@ sealed class AgentAction {
 }
 
 /**
- * Holds the system prompt, user prompt builder, and strict JSON action parser.
+ * Holds the system prompt, user prompt builder, and strict JSON action batch parser.
  */
 object AgentPrompts {
 
     private const val TAG = "VoiceAgent"
     const val MAX_WAIT_SECONDS = 10
+    private const val MAX_BATCH_ACTIONS = 3
 
     val SYSTEM_PROMPT = """
         You are an Android UI controller agent.
         You receive:
         1. The user's goal.
-        2. A history of steps already taken (including any user replies).
-        3. A compact JSON array of visible UI elements on the current Android screen.
+        2. Step history (including any user replies).
+        3. The current screen in ultra-compact lines: `id|type|text|desc` (`btn`=button, `in`=input, `txt`=text, `tgl`=toggle, `scr`=scroll).
 
-        Your job is to choose the SINGLE next best action and reply ONLY with a valid JSON object matching ONE of these exact schemas:
+        Reply ONLY with raw JSON matching:
+        {"actions": [ <1 to 3 action objects> ]}
+
+        Each action object in "actions" must match ONE of:
         - {"action": "open_app", "app_name": "Khatabook", "reason": "Opening app"}
-        - {"action": "open_play_store", "app_name": "Khatabook", "reason": "Opening Play Store to install app"}
-        - {"action": "click", "id": 4, "reason": "Selecting contact Rahul"}
+        - {"action": "open_play_store", "app_name": "Khatabook", "reason": "Opening Play Store"}
+        - {"action": "click", "id": 4, "reason": "Selecting Rahul"}
         - {"action": "type", "id": 7, "text": "500", "reason": "Entering amount"}
-        - {"action": "scroll", "direction": "down", "reason": "Looking for contact"}
-        - {"action": "wait", "seconds": 5, "reason": "Waiting for download or screen to load"}
-        - {"action": "ask_user", "message": "Ready to save. Should I tap Save?"}
+        - {"action": "scroll", "direction": "down", "reason": "Looking for item"}
+        - {"action": "wait", "seconds": 5, "reason": "Waiting for load"}
+        - {"action": "ask_user", "message": "Should I tap Save?"}
         - {"action": "done", "message": "Entry added."}
 
-        Rules:
+        Batching & Rules:
         - Output ONLY raw JSON. No markdown, no code fences, no extra prose.
-        - Only use element "id" values present in the Current Screen JSON.
-        - Use "open_app" when the target app is not currently on screen.
-        - If "open_app" fails because the app is not installed, do NOT guess alternate names more than once—immediately use "ask_user" to ask if the user wants to install it from the Play Store.
-        - If the user agrees to install, call "open_play_store", tap Install (or open the app listing and tap Install), use "wait" (1 to 10 seconds) while downloading, then tap Open.
-        - If a login or account-picker screen appears, use "ask_user" to ask which email ID to select before proceeding.
-        - For "scroll", "direction" must be "down" or "up".
-        - For "wait", "seconds" must be an integer between 1 and 10.
-        - Use "type" only on input/editable nodes or fields that accept text.
-        - Do not repeat actions that already completed the goal; return "done" as soon as the goal is complete.
-        - Do NOT ask unnecessary or repetitive questions. Only use "ask_user" when genuinely required (confirming a Play Store install, choosing a login email/account, or confirming a sensitive action like Pay/Send/Delete/Save).
-        - Always strictly obey the user's latest reply. Never assume a condition changed (like a call ending) unless the screen or user explicitly confirms it.
+        - Only use element "id" numbers visible in the Current Screen list.
+        - Batch 2-3 sequential actions when they safely execute on the SAME visible screen (e.g., `type` into an input followed by `click` on Search/Next/Save, or `type` title then `type` body).
+        - Use a SINGLE-item "actions" array for `open_app`, `open_play_store`, `scroll`, `wait`, `ask_user`, or `done` (since the screen will change or stop).
+        - Use `open_app` if the target app is not on screen. If `open_app` fails because it is not installed, do NOT guess alternate names more than once—immediately use `ask_user` to ask whether to install from Play Store.
+        - If user agrees to install, call `open_play_store`, tap Install, use `wait` (1-10s) if needed, then tap Open.
+        - If a login or account-picker appears, use `ask_user` to ask which email ID to select.
+        - Do NOT ask unnecessary or repetitive questions. Only use `ask_user` when genuinely required (confirming Play Store install, choosing a login email, or confirming a sensitive action like Pay/Send/Delete/Save).
+        - Always strictly obey the user's latest reply. Never assume a condition changed unless the screen or user explicitly confirms it.
     """.trimIndent()
 
     /**
-     * Formats the goal, prior step history, optional hint, and current screen JSON into a prompt.
+     * Formats the goal, prior step history, optional hint, and compact screen representation.
      */
     fun buildUserPrompt(
         goal: String,
         stepHistory: List<String>,
-        screenJson: String,
+        compactScreen: String,
         extraHint: String? = null
     ): String {
         val historyBlock = if (stepHistory.isEmpty()) {
@@ -84,88 +85,108 @@ object AgentPrompts {
             Step History:
             $historyBlock
             $hintSection
-            Current Screen UI JSON:
-            $screenJson
+            Current Screen (id|type|text|desc):
+            $compactScreen
         """.trimIndent()
     }
 
     /**
-     * Parses a raw JSON response from Gemini into an [AgentAction], or returns null if invalid.
+     * Parses a raw JSON response (`{"actions": [...]}` or single action object) into up to 3 [AgentAction]s.
      */
-    fun parseAction(rawJson: String): AgentAction? {
+    fun parseActions(rawJson: String): List<AgentAction> {
         val cleaned = stripMarkdownFences(rawJson)
         if (cleaned.isEmpty()) {
-            Log.e(TAG, "parseAction: empty response")
-            return null
+            Log.e(TAG, "parseActions: empty response")
+            return emptyList()
         }
 
         return try {
-            val json = JSONObject(cleaned)
-            when (json.optString("action").trim().lowercase()) {
-                "open_app" -> parseNamedAction(json, "Opening") { name, reason ->
-                    AgentAction.OpenApp(appName = name, reason = reason)
-                }
-                "open_play_store" -> parseNamedAction(json, "Opening Play Store for") { name, reason ->
-                    AgentAction.OpenPlayStore(appName = name, reason = reason)
-                }
-                "click" -> {
-                    val id = json.optInt("id", -1)
-                    if (id <= 0) {
-                        Log.e(TAG, "parseAction: click missing valid id: $cleaned")
-                        null
-                    } else {
-                        AgentAction.Click(
-                            id = id,
-                            reason = json.optString("reason", "Clicking element $id")
-                        )
+            val root = JSONObject(cleaned)
+            val actionsArray = root.optJSONArray("actions")
+            if (actionsArray != null) {
+                val parsed = mutableListOf<AgentAction>()
+                val limit = minOf(actionsArray.length(), MAX_BATCH_ACTIONS)
+                for (i in 0 until limit) {
+                    val obj = actionsArray.optJSONObject(i) ?: continue
+                    val action = parseSingleActionObject(obj)
+                    if (action == null) {
+                        Log.e(TAG, "parseActions: invalid action item at index $i: $obj")
+                        return emptyList()
                     }
+                    parsed.add(action)
                 }
-                "type" -> {
-                    val id = json.optInt("id", -1)
-                    if (id <= 0 || !json.has("text")) {
-                        Log.e(TAG, "parseAction: type missing valid id or text: $cleaned")
-                        null
-                    } else {
-                        AgentAction.Type(
-                            id = id,
-                            text = json.optString("text"),
-                            reason = json.optString("reason", "Typing into element $id")
-                        )
-                    }
-                }
-                "scroll" -> {
-                    val direction = json.optString("direction", "down").trim().lowercase()
-                    AgentAction.Scroll(
-                        direction = if (direction == "up") "up" else "down",
-                        reason = json.optString("reason", "Scrolling $direction")
-                    )
-                }
-                "wait" -> {
-                    val rawSeconds = json.optInt("seconds", 3)
-                    val cappedSeconds = rawSeconds.coerceIn(1, MAX_WAIT_SECONDS)
-                    AgentAction.Wait(
-                        seconds = cappedSeconds,
-                        reason = json.optString("reason", "Waiting ${cappedSeconds}s")
-                    )
-                }
-                "ask_user" -> {
-                    val message = json.optString("message").trim()
-                        .ifEmpty { "Need your input to continue." }
-                    AgentAction.AskUser(message = message)
-                }
-                "done" -> {
-                    val message = json.optString("message").trim()
-                        .ifEmpty { "Task completed." }
-                    AgentAction.Done(message = message)
-                }
-                else -> {
-                    Log.e(TAG, "parseAction: unknown action in JSON: $cleaned")
-                    null
-                }
+                parsed
+            } else {
+                listOfNotNull(parseSingleActionObject(root))
             }
         } catch (e: Exception) {
-            Log.e(TAG, "parseAction failed for response: $cleaned", e)
-            null
+            Log.e(TAG, "parseActions failed for response: $cleaned", e)
+            emptyList()
+        }
+    }
+
+    private fun parseSingleActionObject(json: JSONObject): AgentAction? {
+        return when (json.optString("action").trim().lowercase()) {
+            "open_app" -> parseNamedAction(json, "Opening") { name, reason ->
+                AgentAction.OpenApp(appName = name, reason = reason)
+            }
+            "open_play_store" -> parseNamedAction(json, "Opening Play Store for") { name, reason ->
+                AgentAction.OpenPlayStore(appName = name, reason = reason)
+            }
+            "click" -> {
+                val id = json.optInt("id", -1)
+                if (id <= 0) {
+                    Log.e(TAG, "parseSingleActionObject: click missing valid id: $json")
+                    null
+                } else {
+                    AgentAction.Click(
+                        id = id,
+                        reason = json.optString("reason", "Clicking element $id")
+                    )
+                }
+            }
+            "type" -> {
+                val id = json.optInt("id", -1)
+                if (id <= 0 || !json.has("text")) {
+                    Log.e(TAG, "parseSingleActionObject: type missing valid id or text: $json")
+                    null
+                } else {
+                    AgentAction.Type(
+                        id = id,
+                        text = json.optString("text"),
+                        reason = json.optString("reason", "Typing into element $id")
+                    )
+                }
+            }
+            "scroll" -> {
+                val direction = json.optString("direction", "down").trim().lowercase()
+                AgentAction.Scroll(
+                    direction = if (direction == "up") "up" else "down",
+                    reason = json.optString("reason", "Scrolling $direction")
+                )
+            }
+            "wait" -> {
+                val rawSeconds = json.optInt("seconds", 3)
+                val cappedSeconds = rawSeconds.coerceIn(1, MAX_WAIT_SECONDS)
+                AgentAction.Wait(
+                    seconds = cappedSeconds,
+                    reason = json.optString("reason", "Waiting ${cappedSeconds}s")
+                )
+            }
+            "ask_user" -> {
+                val message = json.optString("message").trim()
+                    .ifEmpty { "Need your input to continue." }
+                AgentAction.AskUser(message = message)
+            }
+            "done" -> {
+                val message = json.optString("message").trim()
+                    .ifEmpty { "Task completed." }
+                AgentAction.Done(message = message)
+            }
+            else -> {
+                Log.e(TAG, "parseSingleActionObject: unknown action in JSON: $json")
+                null
+            }
         }
     }
 

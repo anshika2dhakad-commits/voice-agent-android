@@ -1,5 +1,6 @@
 package com.voiceagent.app.brain
 
+import android.os.SystemClock
 import android.util.Log
 import com.voiceagent.app.accessibility.AgentAccessibilityService
 import com.voiceagent.app.safety.SafetyGuard
@@ -44,7 +45,8 @@ data class AgentUiState(
 )
 
 /**
- * Orchestrates the Observe -> Think -> Act loop on [Dispatchers.IO].
+ * Orchestrates the Observe -> Think -> Act loop on [Dispatchers.IO] with
+ * multi-action batching and event-driven UI settle detection.
  */
 class AgentController(
     private val geminiClient: GeminiClient = GeminiClient(),
@@ -71,6 +73,11 @@ class AgentController(
         val step: Int,
         val modelUsed: String,
         val action: AgentAction.Click
+    )
+
+    private data class ActionExecutionOutcome(
+        val flow: StepOutcome,
+        val succeeded: Boolean
     )
 
     /**
@@ -182,11 +189,11 @@ class AgentController(
                     service = service
                 )
                 confirmedNodeId = null
-                when (outcome) {
+                when (outcome.flow) {
                     StepOutcome.STOP -> return@launch
-                    StepOutcome.NEXT_WITH_OPEN_SETTLE -> delay(OPEN_APP_SETTLE_DELAY_MS)
-                    StepOutcome.NEXT_WITH_ACTION_SETTLE -> delay(ACTION_SETTLE_DELAY_MS)
-                    StepOutcome.NEXT_NO_DELAY -> Unit
+                    StepOutcome.SETTLE_OPEN -> waitForUiSettle(service, minWaitMs = 450L, maxWaitMs = 1200L)
+                    StepOutcome.SETTLE_ACTION -> waitForUiSettle(service, minWaitMs = 250L, maxWaitMs = 900L)
+                    StepOutcome.NO_DELAY -> Unit
                 }
             } else {
                 confirmedNodeId = null
@@ -286,7 +293,7 @@ class AgentController(
     }
 
     private suspend fun CoroutineScope.runLoop(apiKey: String, goal: String) {
-        var lastScreenJson: String? = null
+        var lastCompactScreen: String? = null
         var sameScreenCount = 0
 
         try {
@@ -306,22 +313,22 @@ class AgentController(
                 val step = stepsExecutedInTask
 
                 updateStatus("Step $step/$MAX_STEPS: Reading screen...", "Reading screen...")
-                val screenJson = service.captureScreenJson()
+                val compactScreen = service.captureCompactScreen()
 
                 if (service.isBlockedScreen()) {
                     stopForSafetyNotice(PRIVACY_PAUSE_MESSAGE, "Paused for privacy")
                     return
                 }
 
-                if (screenJson == "[]" || screenJson.isBlank()) {
+                if (compactScreen.isBlank()) {
                     stopForSafetyNotice(EMPTY_TREE_MESSAGE, "Can't read screen")
                     return
                 }
 
-                if (screenJson == lastScreenJson) {
+                if (compactScreen == lastCompactScreen) {
                     sameScreenCount++
                 } else {
-                    lastScreenJson = screenJson
+                    lastCompactScreen = compactScreen
                     sameScreenCount = 1
                 }
 
@@ -334,7 +341,7 @@ class AgentController(
                 }
 
                 val extraHint = if (isStuck) {
-                    "The previous action did not change the screen (screen JSON identical for 2 consecutive steps). Try a different element, scroll, wait, or ask_user."
+                    "The previous action did not change the screen (UI unchanged for 2 consecutive steps). Try a different element, scroll, wait, or ask_user."
                 } else {
                     null
                 }
@@ -342,7 +349,7 @@ class AgentController(
                 val userPrompt = AgentPrompts.buildUserPrompt(
                     goal = goal,
                     stepHistory = stepHistory,
-                    screenJson = screenJson,
+                    compactScreen = compactScreen,
                     extraHint = extraHint
                 )
 
@@ -362,29 +369,29 @@ class AgentController(
                         return
                     }
                     is GeminiResult.Success -> {
-                        val action = AgentPrompts.parseAction(result.rawJson)
-                        if (action == null) {
-                            finishWithError("[${result.modelUsed}] Invalid JSON action returned.")
+                        val actions = AgentPrompts.parseActions(result.rawJson)
+                        if (actions.isEmpty()) {
+                            finishWithError("[${result.modelUsed}] Invalid JSON actions returned.")
                             return
                         }
 
-                        val outcome = handleAction(
+                        val batchFlow = executeActionBatch(
                             step = step,
                             modelUsed = result.modelUsed,
-                            action = action,
+                            actions = actions,
                             service = service
                         )
-                        when (outcome) {
+                        when (batchFlow) {
                             StepOutcome.STOP -> return
-                            StepOutcome.NEXT_NO_DELAY -> continue
-                            StepOutcome.NEXT_WITH_OPEN_SETTLE -> {
+                            StepOutcome.NO_DELAY -> continue
+                            StepOutcome.SETTLE_OPEN -> {
                                 if (stepsExecutedInTask < MAX_STEPS && isActive) {
-                                    delay(OPEN_APP_SETTLE_DELAY_MS)
+                                    waitForUiSettle(service, minWaitMs = 450L, maxWaitMs = 1200L)
                                 }
                             }
-                            StepOutcome.NEXT_WITH_ACTION_SETTLE -> {
+                            StepOutcome.SETTLE_ACTION -> {
                                 if (stepsExecutedInTask < MAX_STEPS && isActive) {
-                                    delay(ACTION_SETTLE_DELAY_MS)
+                                    waitForUiSettle(service, minWaitMs = 250L, maxWaitMs = 900L)
                                 }
                             }
                         }
@@ -415,12 +422,41 @@ class AgentController(
         }
     }
 
+    private suspend fun executeActionBatch(
+        step: Int,
+        modelUsed: String,
+        actions: List<AgentAction>,
+        service: AgentAccessibilityService
+    ): StepOutcome {
+        var lastOutcome = StepOutcome.SETTLE_ACTION
+
+        for ((index, action) in actions.withIndex()) {
+            currentCoroutineContext().ensureActive()
+
+            val result = handleAction(step, modelUsed, action, service)
+            lastOutcome = result.flow
+
+            if (result.flow == StepOutcome.STOP) {
+                return StepOutcome.STOP
+            }
+            if (!result.succeeded) {
+                Log.w(TAG, "Batch halted at item ${index + 1}/${actions.size} due to action failure")
+                return result.flow
+            }
+            if (index < actions.lastIndex) {
+                delay(INTRA_BATCH_DELAY_MS)
+            }
+        }
+
+        return lastOutcome
+    }
+
     private suspend fun handleAction(
         step: Int,
         modelUsed: String,
         action: AgentAction,
         service: AgentAccessibilityService
-    ): StepOutcome {
+    ): ActionExecutionOutcome {
         return when (action) {
             is AgentAction.Done -> {
                 val msg = "Step $step/$MAX_STEPS [$modelUsed] Done: ${action.message}"
@@ -436,7 +472,7 @@ class AgentController(
                     )
                 }
                 _events.tryEmit(AgentEvent.Done(action.message))
-                StepOutcome.STOP
+                ActionExecutionOutcome(StepOutcome.STOP, succeeded = true)
             }
             is AgentAction.AskUser -> {
                 val msg = "Step $step/$MAX_STEPS [$modelUsed] Ask user: ${action.message}"
@@ -453,7 +489,7 @@ class AgentController(
                     )
                 }
                 _events.tryEmit(AgentEvent.AskUser(action.message))
-                StepOutcome.STOP
+                ActionExecutionOutcome(StepOutcome.STOP, succeeded = true)
             }
             is AgentAction.Wait -> {
                 val seconds = action.seconds.coerceIn(1, AgentPrompts.MAX_WAIT_SECONDS)
@@ -461,7 +497,7 @@ class AgentController(
                 recordStep(step, modelUsed, summary, action.reason, success = true)
                 updateStatus("Waiting ${seconds}s: ${action.reason}", "Waiting ${seconds}s...")
                 delay(seconds * 1000L)
-                StepOutcome.NEXT_NO_DELAY
+                ActionExecutionOutcome(StepOutcome.NO_DELAY, succeeded = true)
             }
             is AgentAction.OpenApp -> {
                 val success = service.executeAction { openApp(action.appName) }
@@ -469,23 +505,23 @@ class AgentController(
                 if (success) {
                     _events.tryEmit(AgentEvent.Speak("Opening ${action.appName}"))
                 }
-                StepOutcome.NEXT_WITH_OPEN_SETTLE
+                ActionExecutionOutcome(StepOutcome.SETTLE_OPEN, succeeded = success)
             }
             is AgentAction.OpenPlayStore -> {
                 val success = service.executeAction { openPlayStore(action.appName) }
                 recordStep(step, modelUsed, "open_play_store(${action.appName}) — ${action.reason}", action.reason, success)
-                StepOutcome.NEXT_WITH_OPEN_SETTLE
+                ActionExecutionOutcome(StepOutcome.SETTLE_OPEN, succeeded = success)
             }
             is AgentAction.Click -> executeClickAction(step, modelUsed, action, service)
             is AgentAction.Type -> {
                 val success = service.executeAction { typeText(action.id, action.text) }
                 recordStep(step, modelUsed, "type(#${action.id}, \"${action.text}\") — ${action.reason}", action.reason, success)
-                StepOutcome.NEXT_WITH_ACTION_SETTLE
+                ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
             }
             is AgentAction.Scroll -> {
                 val success = service.executeAction { scroll(action.direction) }
                 recordStep(step, modelUsed, "scroll(${action.direction}) — ${action.reason}", action.reason, success)
-                StepOutcome.NEXT_WITH_ACTION_SETTLE
+                ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
             }
         }
     }
@@ -495,7 +531,7 @@ class AgentController(
         modelUsed: String,
         action: AgentAction.Click,
         service: AgentAccessibilityService
-    ): StepOutcome {
+    ): ActionExecutionOutcome {
         val clickedLabel = try {
             service.actionExecutor.getNodeLabel(action.id)
         } catch (e: Exception) {
@@ -520,7 +556,7 @@ class AgentController(
                 )
             }
             _events.tryEmit(AgentEvent.AskUser(question))
-            return StepOutcome.STOP
+            return ActionExecutionOutcome(StepOutcome.STOP, succeeded = false)
         }
 
         if (confirmedNodeId == action.id) {
@@ -533,9 +569,29 @@ class AgentController(
         val success = service.executeAction { clickById(action.id) }
         recordStep(step, modelUsed, "click(#${action.id}) — ${action.reason}", action.reason, success)
         return if (success && isInstallClick) {
-            watchPlayStoreInstall()
+            ActionExecutionOutcome(watchPlayStoreInstall(), succeeded = true)
         } else {
-            StepOutcome.NEXT_WITH_ACTION_SETTLE
+            ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
+        }
+    }
+
+    private suspend fun waitForUiSettle(
+        service: AgentAccessibilityService,
+        minWaitMs: Long = 250L,
+        maxWaitMs: Long = 900L
+    ) {
+        val startMs = SystemClock.elapsedRealtime()
+        delay(minWaitMs)
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val now = SystemClock.elapsedRealtime()
+            val totalElapsed = now - startMs
+            val quietForMs = now - service.lastUiChangeTimestamp
+            if (totalElapsed >= maxWaitMs || quietForMs >= minWaitMs) {
+                return
+            }
+            delay(UI_SETTLE_POLL_MS)
         }
     }
 
@@ -567,7 +623,7 @@ class AgentController(
                 stepHistory.add("App installed and opened.")
                 appendLog(line)
                 updateStatus("App installed and opened.", "Opened app")
-                return StepOutcome.NEXT_NO_DELAY
+                return StepOutcome.NO_DELAY
             }
         }
 
@@ -661,9 +717,9 @@ class AgentController(
 
     private enum class StepOutcome {
         STOP,
-        NEXT_WITH_OPEN_SETTLE,
-        NEXT_WITH_ACTION_SETTLE,
-        NEXT_NO_DELAY
+        SETTLE_OPEN,
+        SETTLE_ACTION,
+        NO_DELAY
     }
 
     companion object {
@@ -671,8 +727,8 @@ class AgentController(
 
         private const val TAG = "VoiceAgent"
         private const val MAX_STEPS = 12
-        private const val OPEN_APP_SETTLE_DELAY_MS = 1200L
-        private const val ACTION_SETTLE_DELAY_MS = 550L
+        private const val INTRA_BATCH_DELAY_MS = 150L
+        private const val UI_SETTLE_POLL_MS = 50L
         private const val PLAY_STORE_PACKAGE = "com.android.vending"
         private const val PLAY_STORE_POLL_MS = 2500L
         private const val PLAY_STORE_TIMEOUT_MS = 90_000L

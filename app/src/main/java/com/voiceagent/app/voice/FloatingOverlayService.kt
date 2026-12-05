@@ -59,6 +59,7 @@ class FloatingOverlayService : Service() {
     private val agentController = AgentController.instance
 
     private var voiceManager: VoiceManager? = null
+    private var wakeWordManager: WakeWordManager? = null
     private var windowManager: WindowManager? = null
     private var overlayRoot: LinearLayout? = null
     private var micContainer: FrameLayout? = null
@@ -83,15 +84,22 @@ class FloatingOverlayService : Service() {
         }
 
         voiceManager = VoiceManager(this)
+        wakeWordManager = WakeWordManager(this)
         setupOverlayWindow()
         observeAgentController()
+        syncWakeWordState()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            emergencyStop()
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                emergencyStop()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_REFRESH_WAKE_WORD -> {
+                syncWakeWordState()
+            }
         }
         return START_STICKY
     }
@@ -100,6 +108,8 @@ class FloatingOverlayService : Service() {
         isServiceActive = false
         _isRunning.value = false
         serviceScope.cancel()
+        wakeWordManager?.destroy()
+        wakeWordManager = null
         voiceManager?.destroy()
         voiceManager = null
         removeOverlayWindow()
@@ -351,13 +361,32 @@ class FloatingOverlayService : Service() {
                     }
                     is AgentEvent.Done -> {
                         updateVisualState(OverlayVisualState.IDLE, pillText = null)
-                        voiceManager?.speak(event.message)
+                        val vm = voiceManager
+                        if (vm != null) {
+                            vm.speak(event.message) {
+                                if (isServiceActive && visualState == OverlayVisualState.IDLE) {
+                                    resumeWakeWordIfEnabled()
+                                }
+                            }
+                        } else {
+                            resumeWakeWordIfEnabled()
+                        }
                     }
                     is AgentEvent.Error -> {
                         updateVisualState(OverlayVisualState.IDLE, pillText = null)
-                        voiceManager?.speak(event.message)
+                        val vm = voiceManager
+                        if (vm != null) {
+                            vm.speak(event.message) {
+                                if (isServiceActive && visualState == OverlayVisualState.IDLE) {
+                                    resumeWakeWordIfEnabled()
+                                }
+                            }
+                        } else {
+                            resumeWakeWordIfEnabled()
+                        }
                     }
                     is AgentEvent.AskUser -> {
+                        wakeWordManager?.pause()
                         updateVisualState(OverlayVisualState.WORKING, pillText = event.question)
                         voiceManager?.speak(event.question) {
                             if (isServiceActive && agentController.uiState.value.awaitingUserReply) {
@@ -381,6 +410,7 @@ class FloatingOverlayService : Service() {
                     agentController.stop()
                 }
                 updateVisualState(OverlayVisualState.IDLE, pillText = null)
+                resumeWakeWordIfEnabled()
             }
             OverlayVisualState.IDLE -> {
                 if (agentController.uiState.value.awaitingUserReply) {
@@ -399,6 +429,7 @@ class FloatingOverlayService : Service() {
         }
 
         val vm = voiceManager ?: return
+        wakeWordManager?.pause()
         updateVisualState(OverlayVisualState.LISTENING, pillText = "Listening...")
         vm.startListening(
             onResult = { command ->
@@ -411,12 +442,14 @@ class FloatingOverlayService : Service() {
                 if (!isServiceActive) return@startListening
                 Log.w(TAG, "Command listening error: $errorMsg")
                 updateVisualState(OverlayVisualState.IDLE, pillText = null)
+                resumeWakeWordIfEnabled()
             }
         )
     }
 
     private fun listenForReply() {
         val vm = voiceManager ?: return
+        wakeWordManager?.pause()
         updateVisualState(OverlayVisualState.LISTENING, pillText = "Listening for reply...")
         vm.startListening(
             onResult = { reply ->
@@ -428,6 +461,7 @@ class FloatingOverlayService : Service() {
                 if (!isServiceActive) return@startListening
                 Log.w(TAG, "Reply listening error: $errorMsg")
                 updateVisualState(OverlayVisualState.IDLE, pillText = null)
+                resumeWakeWordIfEnabled()
             }
         )
     }
@@ -438,6 +472,59 @@ class FloatingOverlayService : Service() {
         voiceManager?.stopListening()
         voiceManager?.stopSpeaking()
         updateVisualState(OverlayVisualState.IDLE, pillText = null)
+        resumeWakeWordIfEnabled()
+    }
+
+    private fun syncWakeWordState() {
+        val enabled = isWakeWordEnabled()
+        if (!enabled) {
+            wakeWordManager?.stop()
+            return
+        }
+
+        val phrase = loadCustomWakeWord()
+        wakeWordManager?.start(phrase) {
+            if (!isServiceActive || visualState != OverlayVisualState.IDLE) {
+                return@start
+            }
+            if (agentController.uiState.value.awaitingUserReply) {
+                listenForReply()
+            } else {
+                listenForNewCommand()
+            }
+        }
+        if (visualState != OverlayVisualState.IDLE || agentController.uiState.value.isRunning) {
+            wakeWordManager?.pause()
+        }
+    }
+
+    private fun resumeWakeWordIfEnabled() {
+        if (!isServiceActive || !isWakeWordEnabled()) {
+            return
+        }
+        syncWakeWordState()
+    }
+
+    private fun isWakeWordEnabled(): Boolean {
+        return try {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_WAKE_WORD_ENABLED, false)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to read wake_word_enabled", e)
+            false
+        }
+    }
+
+    private fun loadCustomWakeWord(): String {
+        return try {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_CUSTOM_WAKE_WORD, DEFAULT_WAKE_WORD)
+                .orEmpty()
+                .ifBlank { DEFAULT_WAKE_WORD }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to read custom_wake_word", e)
+            DEFAULT_WAKE_WORD
+        }
     }
 
     private fun updateVisualState(newState: OverlayVisualState, pillText: String?) {
@@ -519,8 +606,12 @@ class FloatingOverlayService : Service() {
         private const val CHANNEL_ID = "voice_agent_overlay"
         private const val NOTIFICATION_ID = 1001
         private const val ACTION_STOP = "com.voiceagent.app.ACTION_STOP_OVERLAY"
+        private const val ACTION_REFRESH_WAKE_WORD = "com.voiceagent.app.ACTION_REFRESH_WAKE_WORD"
         private const val PREFS_NAME = "voice_agent_prefs"
         private const val KEY_API_KEY = "gemini_api_key"
+        private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
+        private const val KEY_CUSTOM_WAKE_WORD = "custom_wake_word"
+        private const val DEFAULT_WAKE_WORD = "hey nova"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -531,6 +622,18 @@ class FloatingOverlayService : Service() {
                 ContextCompat.startForegroundService(context, intent)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start FloatingOverlayService", e)
+            }
+        }
+
+        fun refreshWakeWord(context: Context) {
+            if (!_isRunning.value) return
+            try {
+                val intent = Intent(context, FloatingOverlayService::class.java).apply {
+                    action = ACTION_REFRESH_WAKE_WORD
+                }
+                context.startService(intent)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to refresh wake word in FloatingOverlayService", e)
             }
         }
 
