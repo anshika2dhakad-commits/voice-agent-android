@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import com.voiceagent.app.safety.SafetyGuard
 
 /**
  * Core Android AccessibilityService providing screen inspection and UI action execution.
@@ -48,7 +49,25 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Returns the foreground window package name, or null if unavailable.
+     */
+    fun getForegroundPackage(): String? {
+        return try {
+            rootInActiveWindow?.packageName?.toString()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to read foreground package", e)
+            null
+        }
+    }
+
+    /**
+     * Returns true if the foreground app is a blocked financial, UPI, or password-manager screen.
+     */
+    fun isBlockedScreen(): Boolean = SafetyGuard.isBlockedPackage(getForegroundPackage())
+
+    /**
      * Captures the currently active window UI hierarchy as a compact JSON array string.
+     * Refuses to scrape if the active package is blocked by [SafetyGuard].
      */
     fun captureScreenJson(): String {
         return try {
@@ -56,6 +75,10 @@ class AgentAccessibilityService : AccessibilityService() {
             if (root == null) {
                 uiTreeParser.clear()
                 Log.w(TAG, "captureScreenJson: rootInActiveWindow is null")
+                "[]"
+            } else if (SafetyGuard.isBlockedPackage(root.packageName?.toString())) {
+                uiTreeParser.clear()
+                Log.w(TAG, "captureScreenJson blocked for sensitive package: ${root.packageName}")
                 "[]"
             } else {
                 uiTreeParser.parse(root)

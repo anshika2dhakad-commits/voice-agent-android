@@ -12,11 +12,18 @@ import org.json.JSONObject
  */
 class UiTreeParser {
 
+    private data class ParsedCandidate(
+        val id: Int,
+        val isInteractive: Boolean,
+        val json: JSONObject
+    )
+
     private val nodeMap = mutableMapOf<Int, AccessibilityNodeInfo>()
     private var nextId = 1
 
     /**
-     * Parses [rootNode] into a compact JSON string and updates the in-memory ID-to-node map.
+     * Parses [rootNode] into a compact JSON string (capped at 60 relevant nodes)
+     * and updates the in-memory ID-to-node map.
      */
     fun parse(rootNode: AccessibilityNodeInfo?): String {
         clear()
@@ -24,11 +31,17 @@ class UiTreeParser {
             return "[]"
         }
 
-        val items = JSONArray()
+        val candidates = mutableListOf<ParsedCandidate>()
         try {
-            traverse(rootNode, depth = 0, out = items)
+            traverse(rootNode, depth = 0, out = candidates)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to parse UI tree", e)
+        }
+
+        val selected = selectTopRelevantNodes(candidates)
+        val items = JSONArray()
+        for (candidate in selected) {
+            items.put(candidate.json)
         }
         return items.toString()
     }
@@ -43,14 +56,7 @@ class UiTreeParser {
      */
     fun clear() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            nodeMap.values.forEach { node ->
-                try {
-                    @Suppress("DEPRECATION")
-                    node.recycle()
-                } catch (e: Exception) {
-                    Log.w(TAG, "Node recycle skipped: ${e.message}")
-                }
-            }
+            nodeMap.values.forEach { node -> recycleSafely(node) }
         }
         nodeMap.clear()
         nextId = 1
@@ -59,9 +65,9 @@ class UiTreeParser {
     private fun traverse(
         node: AccessibilityNodeInfo?,
         depth: Int,
-        out: JSONArray
+        out: MutableList<ParsedCandidate>
     ) {
-        if (node == null || depth > MAX_DEPTH || out.length() >= MAX_NODES) {
+        if (node == null || depth > MAX_DEPTH || out.size >= MAX_SCAN_NODES) {
             return
         }
         if (!node.isVisibleToUser) {
@@ -71,7 +77,7 @@ class UiTreeParser {
         val text = node.text?.toString()?.trim().orEmpty()
         val contentDesc = node.contentDescription?.toString()?.trim().orEmpty()
         val hint = node.hintText?.toString()?.trim().orEmpty()
-        val isInteractive = node.isClickable || node.isEditable || node.isScrollable
+        val isInteractive = node.isClickable || node.isEditable || node.isScrollable || node.isCheckable
         val hasLabel = text.isNotEmpty() || contentDesc.isNotEmpty() || hint.isNotEmpty()
 
         var retained = false
@@ -79,26 +85,70 @@ class UiTreeParser {
             val id = nextId++
             nodeMap[id] = node
             retained = true
-            out.put(buildNodeJson(id, node, text, contentDesc, hint))
+            out.add(
+                ParsedCandidate(
+                    id = id,
+                    isInteractive = isInteractive,
+                    json = buildNodeJson(id, node, text, contentDesc, hint)
+                )
+            )
         }
 
         val childCount = node.childCount
         for (i in 0 until childCount) {
-            if (out.length() >= MAX_NODES) {
+            if (out.size >= MAX_SCAN_NODES) {
                 break
             }
             val child = node.getChild(i) ?: continue
             traverse(child, depth + 1, out)
         }
 
-        // Recycle intermediate wrapper nodes that are neither the root nor stored in nodeMap.
-        if (!retained && depth > 0 && Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            try {
-                @Suppress("DEPRECATION")
-                node.recycle()
-            } catch (e: Exception) {
-                Log.w(TAG, "Intermediate node recycle skipped: ${e.message}")
+        if (!retained && depth > 0) {
+            recycleSafely(node)
+        }
+    }
+
+    private fun selectTopRelevantNodes(candidates: List<ParsedCandidate>): List<ParsedCandidate> {
+        if (candidates.size <= MAX_OUTPUT_NODES) {
+            return candidates
+        }
+
+        val interactiveIds = candidates
+            .asSequence()
+            .filter { it.isInteractive }
+            .take(MAX_OUTPUT_NODES)
+            .map { it.id }
+            .toMutableSet()
+
+        if (interactiveIds.size < MAX_OUTPUT_NODES) {
+            val remainingSlots = MAX_OUTPUT_NODES - interactiveIds.size
+            candidates
+                .asSequence()
+                .filter { !it.isInteractive }
+                .take(remainingSlots)
+                .forEach { interactiveIds.add(it.id) }
+        }
+
+        val kept = ArrayList<ParsedCandidate>(MAX_OUTPUT_NODES)
+        for (candidate in candidates) {
+            if (candidate.id in interactiveIds) {
+                kept.add(candidate)
+            } else {
+                nodeMap.remove(candidate.id)?.let { recycleSafely(it) }
             }
+        }
+        return kept
+    }
+
+    private fun recycleSafely(node: AccessibilityNodeInfo) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return
+        }
+        try {
+            @Suppress("DEPRECATION")
+            node.recycle()
+        } catch (e: Exception) {
+            Log.w(TAG, "Node recycle skipped: ${e.message}")
         }
     }
 
@@ -153,8 +203,9 @@ class UiTreeParser {
     companion object {
         private const val TAG = "VoiceAgent"
         private const val MAX_DEPTH = 50
-        private const val MAX_NODES = 250
-        private const val MAX_TEXT_LENGTH = 120
+        private const val MAX_SCAN_NODES = 160
+        private const val MAX_OUTPUT_NODES = 60
+        private const val MAX_TEXT_LENGTH = 80
         private const val MAX_HINT_LENGTH = 80
     }
 }

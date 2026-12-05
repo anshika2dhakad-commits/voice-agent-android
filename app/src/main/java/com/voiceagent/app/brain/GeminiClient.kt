@@ -5,8 +5,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -26,12 +28,6 @@ sealed class GeminiResult {
  * Lightweight OkHttp REST client for the Gemini API with automatic model fallback.
  */
 class GeminiClient {
-
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .build()
 
     /**
      * Sends [userPrompt] to Gemini using [models] as the ordered fallback chain.
@@ -63,7 +59,7 @@ class GeminiClient {
 
             var retryWithBackoff = false
             try {
-                httpClient.newCall(request).execute().use { response ->
+                sharedHttpClient.newCall(request).execute().use { response ->
                     val responseBody = response.body?.string().orEmpty()
                     val code = response.code
 
@@ -120,6 +116,7 @@ class GeminiClient {
         val generationConfig = JSONObject()
             .put("responseMimeType", "application/json")
             .put("temperature", 0.1)
+            .put("maxOutputTokens", MAX_OUTPUT_TOKENS)
 
         return JSONObject()
             .put("systemInstruction", systemInstruction)
@@ -171,8 +168,17 @@ class GeminiClient {
         private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
         private const val HTTP_SERVICE_UNAVAILABLE = 503
         private const val BACKOFF_503_DELAY_MS = 1000L
+        private const val MAX_OUTPUT_TOKENS = 160
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val RETRYABLE_HTTP_CODES = setOf(429, 503, 404)
+
+        private val sharedHttpClient: OkHttpClient = OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
 
         val DEFAULT_FALLBACK_MODELS: List<String> = listOf(
             "gemini-3.5-flash-lite",

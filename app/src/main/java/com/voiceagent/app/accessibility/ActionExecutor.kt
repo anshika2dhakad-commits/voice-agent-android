@@ -9,6 +9,14 @@ import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
 
 /**
+ * Result of matching the longest installed app name at the beginning of a spoken command.
+ */
+data class AppPrefixMatch(
+    val appName: String,
+    val remainingCommand: String
+)
+
+/**
  * Executes UI and navigation actions on behalf of the accessibility service.
  */
 class ActionExecutor(
@@ -28,29 +36,71 @@ class ActionExecutor(
 
         return try {
             val pm = service.packageManager
-            val mainIntent = Intent(Intent.ACTION_MAIN).apply {
-                addCategory(Intent.CATEGORY_LAUNCHER)
-            }
-            val apps = pm.queryIntentActivities(mainIntent, PackageManager.MATCH_ALL)
+            val apps = queryLauncherApps(pm)
             val matchedPackage = findBestPackageMatch(pm, apps, query)
             if (matchedPackage == null) {
                 Log.w(TAG, "No installed app matched '$appName'")
                 return false
             }
-
-            val launchIntent = pm.getLaunchIntentForPackage(matchedPackage)?.apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (launchIntent == null) {
-                Log.w(TAG, "No launch intent for package '$matchedPackage'")
-                return false
-            }
-
-            service.startActivity(launchIntent)
-            true
+            launchPackage(pm, matchedPackage)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to open app '$appName'", e)
             false
+        }
+    }
+
+    /**
+     * Finds the longest installed launchable app label matching the start of [rawTextAfterOpen],
+     * launches that app, and returns the matched label plus any remaining command text.
+     */
+    fun openAppByPrefix(rawTextAfterOpen: String): AppPrefixMatch? {
+        val trimmed = rawTextAfterOpen.trim()
+        if (trimmed.isEmpty()) {
+            return null
+        }
+
+        return try {
+            val pm = service.packageManager
+            val apps = queryLauncherApps(pm)
+
+            var bestPackage: String? = null
+            var bestLabel = ""
+            var bestRemaining = ""
+
+            for (info in apps) {
+                val packageName = info.activityInfo?.packageName ?: continue
+                val label = info.loadLabel(pm)?.toString()?.trim().orEmpty()
+                if (label.length < 2) continue
+
+                val labelWords = label.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                if (labelWords.isEmpty()) continue
+
+                val prefixRegex = Regex(
+                    "^(" + labelWords.joinToString("\\s+") { Regex.escape(it) } + ")(?:(?:\\s*,\\s*|\\s+)(.*))?$",
+                    RegexOption.IGNORE_CASE
+                )
+                val match = prefixRegex.matchEntire(trimmed) ?: continue
+                if (label.length > bestLabel.length) {
+                    bestPackage = packageName
+                    bestLabel = label
+                    bestRemaining = match.groupValues.getOrNull(2).orEmpty()
+                }
+            }
+
+            val matchedPkg = bestPackage ?: return null
+            if (!launchPackage(pm, matchedPkg)) {
+                return null
+            }
+
+            val cleanedRemaining = bestRemaining
+                .trim()
+                .replaceFirst(LEADING_CONNECTOR_REGEX, "")
+                .trim()
+
+            AppPrefixMatch(appName = bestLabel, remainingCommand = cleanedRemaining)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed prefix app match for '$rawTextAfterOpen'", e)
+            null
         }
     }
 
@@ -234,6 +284,25 @@ class ActionExecutor(
         }
     }
 
+    private fun queryLauncherApps(pm: PackageManager): List<android.content.pm.ResolveInfo> {
+        val mainIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+        return pm.queryIntentActivities(mainIntent, PackageManager.MATCH_ALL)
+    }
+
+    private fun launchPackage(pm: PackageManager, packageName: String): Boolean {
+        val launchIntent = pm.getLaunchIntentForPackage(packageName)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (launchIntent == null) {
+            Log.w(TAG, "No launch intent for package '$packageName'")
+            return false
+        }
+        service.startActivity(launchIntent)
+        return true
+    }
+
     private fun findBestPackageMatch(
         pm: PackageManager,
         apps: List<android.content.pm.ResolveInfo>,
@@ -351,5 +420,6 @@ class ActionExecutor(
         private const val TAG = "VoiceAgent"
         private const val MAX_PARENT_HOPS = 6
         private const val MAX_SCROLL_SEARCH_DEPTH = 30
+        private val LEADING_CONNECTOR_REGEX = Regex("^(?:and|then)\\b\\s*|^,\\s*", RegexOption.IGNORE_CASE)
     }
 }

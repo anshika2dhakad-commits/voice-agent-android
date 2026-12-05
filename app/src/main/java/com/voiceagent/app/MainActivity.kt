@@ -150,7 +150,7 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = "Voice Agent (Phase 3)",
+            text = "Voice Agent",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.SemiBold
         )

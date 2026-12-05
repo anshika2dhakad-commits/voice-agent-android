@@ -360,22 +360,23 @@ class LocalCommandRouter {
         original: String,
         service: AgentAccessibilityService
     ): RouteResult {
-        val match = MULTI_OPEN_REGEX.matchEntire(original.trim()) ?: return RouteResult.NotHandled
-        val appName = match.groupValues[1].trim()
-        val rest = match.groupValues[2].trim()
-        if (appName.isEmpty() || rest.isEmpty()) {
+        val openMatch = OPEN_APP_REGEX.matchEntire(original.trim()) ?: return RouteResult.NotHandled
+        val afterOpen = openMatch.groupValues[1].trim()
+        if (afterOpen.isEmpty()) {
             return RouteResult.NotHandled
         }
 
-        val opened = service.executeAction { openApp(appName) }
-        if (!opened) {
-            return RouteResult.NotHandled
+        val prefixMatch = service.actionExecutor.openAppByPrefix(afterOpen)
+            ?: return RouteResult.NotHandled
+
+        if (prefixMatch.remainingCommand.isEmpty()) {
+            return RouteResult.Handled("Opened ${prefixMatch.appName}.")
         }
 
         delay(APP_LAUNCH_SETTLE_MS)
         return RouteResult.PreExecutedAndContinue(
-            completedAction = "Opened $appName locally",
-            remainingGoal = rest
+            completedAction = "Opened ${prefixMatch.appName} locally",
+            remainingGoal = prefixMatch.remainingCommand
         )
     }
 
@@ -443,7 +444,7 @@ class LocalCommandRouter {
 
     companion object {
         private const val TAG = "VoiceAgent"
-        private const val APP_LAUNCH_SETTLE_MS = 1500L
+        private const val APP_LAUNCH_SETTLE_MS = 1200L
 
         private val FLASHLIGHT_WORD_REGEX = Regex("\\b(flashlight|torch)\\b")
         private val ON_WORD_REGEX = Regex("\\bon\\b")
@@ -459,9 +460,5 @@ class LocalCommandRouter {
         private val OPEN_APP_REGEX = Regex("^(?:open|launch)\\s+(.+)$", RegexOption.IGNORE_CASE)
         private val TAP_REGEX = Regex("^(?:tap|click|press)\\s+(.+)$", RegexOption.IGNORE_CASE)
         private val TYPE_REGEX = Regex("^(?:type|write)\\s+(.+)$", RegexOption.IGNORE_CASE)
-        private val MULTI_OPEN_REGEX = Regex(
-            "^(?:open|launch)\\s+(.+?)(?:\\s+and\\s+|\\s+then\\s+|\\s*,\\s*)(.+)$",
-            RegexOption.IGNORE_CASE
-        )
     }
 }

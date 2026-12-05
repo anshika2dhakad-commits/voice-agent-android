@@ -2,6 +2,7 @@ package com.voiceagent.app.brain
 
 import android.util.Log
 import com.voiceagent.app.accessibility.AgentAccessibilityService
+import com.voiceagent.app.safety.SafetyGuard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,7 +63,15 @@ class AgentController(
     private var currentGoal: String = ""
     private var lastAskedQuestion: String = ""
     private var stepsExecutedInTask: Int = 0
+    private var confirmedNodeId: Int? = null
+    private var pendingConfirmClick: PendingClick? = null
     private var activeJob: Job? = null
+
+    private data class PendingClick(
+        val step: Int,
+        val modelUsed: String,
+        val action: AgentAction.Click
+    )
 
     /**
      * Starts a fresh Observe -> Think -> Act loop for [goal] using [apiKey].
@@ -81,9 +90,7 @@ class AgentController(
         }
 
         activeJob?.cancel()
-        stepHistory.clear()
-        stepsExecutedInTask = 0
-        lastAskedQuestion = ""
+        resetTaskState()
         currentApiKey = trimmedKey
         currentGoal = trimmedGoal
 
@@ -103,7 +110,7 @@ class AgentController(
 
     /**
      * Resumes a paused [AgentAction.AskUser] loop by appending the Q&A to [stepHistory],
-     * or cancels immediately on a clear user refusal without calling Gemini again.
+     * executing any confirmed sensitive tap, or cancelling immediately on refusal.
      */
     fun submitReply(reply: String) {
         val trimmedReply = reply.trim()
@@ -126,6 +133,8 @@ class AgentController(
         if (isRefusalReply(trimmedReply)) {
             activeJob?.cancel()
             activeJob = null
+            pendingConfirmClick = null
+            confirmedNodeId = null
             lastAskedQuestion = ""
             Log.i(TAG, "Loop cancelled on user refusal: $trimmedReply")
             appendLog("Done: Cancelled as requested.")
@@ -142,36 +151,61 @@ class AgentController(
             return
         }
 
-        if (AgentAccessibilityService.instance == null) {
+        val service = AgentAccessibilityService.instance
+        if (service == null) {
             setIdleError("Accessibility Service is disabled. Enable it first.")
             return
         }
 
-        activeJob?.cancel()
+        val confirmedPending = pendingConfirmClick
+        pendingConfirmClick = null
         lastAskedQuestion = ""
+        activeJob?.cancel()
 
         _uiState.update {
             it.copy(
                 isRunning = true,
                 awaitingUserReply = false,
                 pendingQuestion = "",
-                statusText = "Resuming with reply..."
+                statusText = "Resuming with reply...",
+                shortStatus = "Resuming..."
             )
         }
 
         activeJob = controllerScope.launch {
-            runLoop(apiKey = currentApiKey, goal = currentGoal)
+            if (confirmedPending != null && isAffirmativeReply(trimmedReply)) {
+                confirmedNodeId = confirmedPending.action.id
+                val outcome = executeClickAction(
+                    step = confirmedPending.step,
+                    modelUsed = confirmedPending.modelUsed,
+                    action = confirmedPending.action,
+                    service = service
+                )
+                confirmedNodeId = null
+                when (outcome) {
+                    StepOutcome.STOP -> return@launch
+                    StepOutcome.NEXT_WITH_OPEN_SETTLE -> delay(OPEN_APP_SETTLE_DELAY_MS)
+                    StepOutcome.NEXT_WITH_ACTION_SETTLE -> delay(ACTION_SETTLE_DELAY_MS)
+                    StepOutcome.NEXT_NO_DELAY -> Unit
+                }
+            } else {
+                confirmedNodeId = null
+            }
+
+            if (isActive) {
+                runLoop(apiKey = currentApiKey, goal = currentGoal)
+            }
         }
     }
 
     /**
-     * Immediately cancels the running agent loop.
+     * Immediately cancels the running agent loop and resets task state.
      */
     fun stop() {
         val wasRunning = activeJob?.isActive == true
         activeJob?.cancel()
         activeJob = null
-        lastAskedQuestion = ""
+        resetTaskState()
         if (wasRunning) {
             appendLog("Stopped by user.")
             _uiState.update {
@@ -179,7 +213,8 @@ class AgentController(
                     isRunning = false,
                     awaitingUserReply = false,
                     pendingQuestion = "",
-                    statusText = "Stopped by user."
+                    statusText = "Stopped by user.",
+                    shortStatus = "Stopped"
                 )
             }
         } else {
@@ -191,6 +226,14 @@ class AgentController(
                 )
             }
         }
+    }
+
+    private fun resetTaskState() {
+        stepHistory.clear()
+        stepsExecutedInTask = 0
+        lastAskedQuestion = ""
+        confirmedNodeId = null
+        pendingConfirmClick = null
     }
 
     private suspend fun CoroutineScope.runCommand(apiKey: String, goal: String) {
@@ -254,11 +297,26 @@ class AgentController(
                     return
                 }
 
+                if (service.isBlockedScreen()) {
+                    stopForSafetyNotice(PRIVACY_PAUSE_MESSAGE, "Paused for privacy")
+                    return
+                }
+
                 stepsExecutedInTask++
                 val step = stepsExecutedInTask
 
-                updateStatus("Step $step/$MAX_STEPS: Reading screen...")
+                updateStatus("Step $step/$MAX_STEPS: Reading screen...", "Reading screen...")
                 val screenJson = service.captureScreenJson()
+
+                if (service.isBlockedScreen()) {
+                    stopForSafetyNotice(PRIVACY_PAUSE_MESSAGE, "Paused for privacy")
+                    return
+                }
+
+                if (screenJson == "[]" || screenJson.isBlank()) {
+                    stopForSafetyNotice(EMPTY_TREE_MESSAGE, "Can't read screen")
+                    return
+                }
 
                 if (screenJson == lastScreenJson) {
                     sameScreenCount++
@@ -288,7 +346,7 @@ class AgentController(
                     extraHint = extraHint
                 )
 
-                updateStatus("Step $step/$MAX_STEPS: Thinking...")
+                updateStatus("Step $step/$MAX_STEPS: Thinking...", "Thinking...")
                 val result = geminiClient.generateAction(
                     apiKey = apiKey,
                     systemPrompt = AgentPrompts.SYSTEM_PROMPT,
@@ -319,9 +377,14 @@ class AgentController(
                         when (outcome) {
                             StepOutcome.STOP -> return
                             StepOutcome.NEXT_NO_DELAY -> continue
-                            StepOutcome.NEXT_WITH_SETTLE -> {
+                            StepOutcome.NEXT_WITH_OPEN_SETTLE -> {
                                 if (stepsExecutedInTask < MAX_STEPS && isActive) {
-                                    delay(STEP_SETTLE_DELAY_MS)
+                                    delay(OPEN_APP_SETTLE_DELAY_MS)
+                                }
+                            }
+                            StepOutcome.NEXT_WITH_ACTION_SETTLE -> {
+                                if (stepsExecutedInTask < MAX_STEPS && isActive) {
+                                    delay(ACTION_SETTLE_DELAY_MS)
                                 }
                             }
                         }
@@ -332,7 +395,11 @@ class AgentController(
             if (isActive && stepsExecutedInTask >= MAX_STEPS) {
                 appendLog("Reached maximum limit of $MAX_STEPS steps.")
                 _uiState.update {
-                    it.copy(isRunning = false, statusText = "Stopped after $MAX_STEPS steps.")
+                    it.copy(
+                        isRunning = false,
+                        statusText = "Stopped after $MAX_STEPS steps.",
+                        shortStatus = "Max steps reached"
+                    )
                 }
             }
         } catch (e: CancellationException) {
@@ -402,41 +469,73 @@ class AgentController(
                 if (success) {
                     _events.tryEmit(AgentEvent.Speak("Opening ${action.appName}"))
                 }
-                StepOutcome.NEXT_WITH_SETTLE
+                StepOutcome.NEXT_WITH_OPEN_SETTLE
             }
             is AgentAction.OpenPlayStore -> {
                 val success = service.executeAction { openPlayStore(action.appName) }
                 recordStep(step, modelUsed, "open_play_store(${action.appName}) — ${action.reason}", action.reason, success)
-                StepOutcome.NEXT_WITH_SETTLE
+                StepOutcome.NEXT_WITH_OPEN_SETTLE
             }
-            is AgentAction.Click -> {
-                val inPlayStore = service.executeAction { isForegroundPackage(PLAY_STORE_PACKAGE) }
-                val clickedLabel = try {
-                    service.actionExecutor.getNodeLabel(action.id)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to inspect label for node ${action.id}", e)
-                    ""
-                }
-                val isInstallClick = inPlayStore && clickedLabel.equals("install", ignoreCase = true)
-
-                val success = service.executeAction { clickById(action.id) }
-                recordStep(step, modelUsed, "click(#${action.id}) — ${action.reason}", action.reason, success)
-                if (success && isInstallClick) {
-                    watchPlayStoreInstall()
-                } else {
-                    StepOutcome.NEXT_WITH_SETTLE
-                }
-            }
+            is AgentAction.Click -> executeClickAction(step, modelUsed, action, service)
             is AgentAction.Type -> {
                 val success = service.executeAction { typeText(action.id, action.text) }
                 recordStep(step, modelUsed, "type(#${action.id}, \"${action.text}\") — ${action.reason}", action.reason, success)
-                StepOutcome.NEXT_WITH_SETTLE
+                StepOutcome.NEXT_WITH_ACTION_SETTLE
             }
             is AgentAction.Scroll -> {
                 val success = service.executeAction { scroll(action.direction) }
                 recordStep(step, modelUsed, "scroll(${action.direction}) — ${action.reason}", action.reason, success)
-                StepOutcome.NEXT_WITH_SETTLE
+                StepOutcome.NEXT_WITH_ACTION_SETTLE
             }
+        }
+    }
+
+    private suspend fun executeClickAction(
+        step: Int,
+        modelUsed: String,
+        action: AgentAction.Click,
+        service: AgentAccessibilityService
+    ): StepOutcome {
+        val clickedLabel = try {
+            service.actionExecutor.getNodeLabel(action.id)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to inspect label for node ${action.id}", e)
+            ""
+        }
+
+        if (SafetyGuard.isSensitiveAction(clickedLabel) && confirmedNodeId != action.id) {
+            val question = "Should I tap $clickedLabel?"
+            pendingConfirmClick = PendingClick(step = step, modelUsed = modelUsed, action = action)
+            lastAskedQuestion = question
+            val logLine = "Step $step/$MAX_STEPS [safety]: Sensitive action '$clickedLabel' — asking confirmation."
+            Log.i(TAG, logLine)
+            appendLog(logLine)
+            _uiState.update {
+                it.copy(
+                    isRunning = false,
+                    awaitingUserReply = true,
+                    pendingQuestion = question,
+                    statusText = "Confirm: $question",
+                    shortStatus = question
+                )
+            }
+            _events.tryEmit(AgentEvent.AskUser(question))
+            return StepOutcome.STOP
+        }
+
+        if (confirmedNodeId == action.id) {
+            confirmedNodeId = null
+        }
+
+        val inPlayStore = service.executeAction { isForegroundPackage(PLAY_STORE_PACKAGE) }
+        val isInstallClick = inPlayStore && clickedLabel.equals("install", ignoreCase = true)
+
+        val success = service.executeAction { clickById(action.id) }
+        recordStep(step, modelUsed, "click(#${action.id}) — ${action.reason}", action.reason, success)
+        return if (success && isInstallClick) {
+            watchPlayStoreInstall()
+        } else {
+            StepOutcome.NEXT_WITH_ACTION_SETTLE
         }
     }
 
@@ -450,7 +549,7 @@ class AgentController(
             currentCoroutineContext().ensureActive()
 
             val elapsedSec = (attempt * PLAY_STORE_POLL_MS) / 1000L
-            updateStatus("Installing app in Play Store... (${elapsedSec}s/90s)")
+            updateStatus("Installing app in Play Store... (${elapsedSec}s/90s)", "Installing (${elapsedSec}s)...")
 
             val activeService = AgentAccessibilityService.instance
             if (activeService == null) {
@@ -467,13 +566,28 @@ class AgentController(
                 Log.i(TAG, line)
                 stepHistory.add("App installed and opened.")
                 appendLog(line)
-                updateStatus("App installed and opened.")
+                updateStatus("App installed and opened.", "Opened app")
                 return StepOutcome.NEXT_NO_DELAY
             }
         }
 
         finishWithError("Timed out after 90s waiting for Play Store install to finish.")
         return StepOutcome.STOP
+    }
+
+    private fun stopForSafetyNotice(message: String, short: String) {
+        Log.w(TAG, message)
+        appendLog("Safety: $message")
+        _uiState.update {
+            it.copy(
+                isRunning = false,
+                awaitingUserReply = false,
+                pendingQuestion = "",
+                statusText = message,
+                shortStatus = short
+            )
+        }
+        _events.tryEmit(AgentEvent.Done(message))
     }
 
     private fun recordStep(
@@ -502,12 +616,21 @@ class AgentController(
         return REFUSAL_PREFIXES.any { prefix -> normalized.startsWith(prefix) }
     }
 
+    private fun isAffirmativeReply(reply: String): Boolean {
+        val normalized = reply.trim().lowercase().replace(Regex("[.!?,]+$"), "").trim()
+        if (normalized in AFFIRMATIVE_PHRASES) {
+            return true
+        }
+        return AFFIRMATIVE_PREFIXES.any { prefix -> normalized.startsWith(prefix) }
+    }
+
     private fun setIdleError(message: String) {
         Log.w(TAG, message)
         _uiState.update {
             it.copy(
                 isRunning = false,
                 statusText = message,
+                shortStatus = "Error",
                 logs = it.logs + "Error: $message"
             )
         }
@@ -538,7 +661,8 @@ class AgentController(
 
     private enum class StepOutcome {
         STOP,
-        NEXT_WITH_SETTLE,
+        NEXT_WITH_OPEN_SETTLE,
+        NEXT_WITH_ACTION_SETTLE,
         NEXT_NO_DELAY
     }
 
@@ -547,11 +671,16 @@ class AgentController(
 
         private const val TAG = "VoiceAgent"
         private const val MAX_STEPS = 12
-        private const val STEP_SETTLE_DELAY_MS = 1200L
+        private const val OPEN_APP_SETTLE_DELAY_MS = 1200L
+        private const val ACTION_SETTLE_DELAY_MS = 550L
         private const val PLAY_STORE_PACKAGE = "com.android.vending"
         private const val PLAY_STORE_POLL_MS = 2500L
         private const val PLAY_STORE_TIMEOUT_MS = 90_000L
         private const val PLAY_STORE_LAUNCH_SETTLE_MS = 2000L
+        private const val PRIVACY_PAUSE_MESSAGE =
+            "Paused for privacy on this banking or password screen."
+        private const val EMPTY_TREE_MESSAGE = "I can't read this screen."
+
         private val PLAY_STORE_OPEN_LABELS = setOf("open", "play")
 
         private val REFUSAL_PHRASES = setOf(
@@ -579,6 +708,33 @@ class AgentController(
             "don't ",
             "dont ",
             "never mind"
+        )
+
+        private val AFFIRMATIVE_PHRASES = setOf(
+            "yes",
+            "yeah",
+            "yep",
+            "yup",
+            "ok",
+            "okay",
+            "confirm",
+            "go ahead",
+            "sure",
+            "do it",
+            "tap it",
+            "proceed"
+        )
+
+        private val AFFIRMATIVE_PREFIXES = listOf(
+            "yes,",
+            "yes ",
+            "yeah ",
+            "ok,",
+            "ok ",
+            "okay,",
+            "okay ",
+            "confirm ",
+            "go ahead"
         )
     }
 }
