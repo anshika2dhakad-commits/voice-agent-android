@@ -18,6 +18,8 @@ import android.util.Log
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.voiceagent.app.accessibility.AgentAccessibilityService
+import com.voiceagent.app.memory.PersonalMemory
+import com.voiceagent.app.memory.RoutineManager
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
@@ -53,20 +55,89 @@ class LocalCommandRouter {
         command: String,
         service: AgentAccessibilityService? = AgentAccessibilityService.instance
     ): RouteResult {
+        val localResult = routeLocalOnly(command, service)
+        if (localResult !is RouteResult.NotHandled) {
+            return localResult
+        }
+        return tryPreExecuteOpen(command, service)
+    }
+
+    /**
+     * Routes memory teaching, custom routines, and single-step Layer 1/2 commands in 0 API calls,
+     * without running multi-step app-open pre-execution (so [SkillCache] can match full workflows first).
+     */
+    suspend fun routeLocalOnly(
+        command: String,
+        service: AgentAccessibilityService? = AgentAccessibilityService.instance
+    ): RouteResult {
         val trimmed = command.trim()
         if (trimmed.isEmpty() || service == null) {
             return RouteResult.NotHandled
         }
 
-        val lower = trimmed.lowercase().replace(Regex("\\s+"), " ")
+        handleRemember(trimmed, service)?.let { return it }
+        handleRoutine(trimmed, service)?.let { return it }
+
+        val resolved = PersonalMemory.resolveAliases(service, trimmed)
+        return routeSingleStep(resolved, service)
+    }
+
+    /**
+     * Attempts smart prefix app-launch pre-execution for multi-step commands.
+     */
+    suspend fun tryPreExecuteOpen(
+        command: String,
+        service: AgentAccessibilityService? = AgentAccessibilityService.instance
+    ): RouteResult {
+        val trimmed = command.trim()
+        if (trimmed.isEmpty() || service == null) {
+            return RouteResult.NotHandled
+        }
+        val resolved = PersonalMemory.resolveAliases(service, trimmed)
+        return handleMultiStepPreExecution(resolved, service)
+    }
+
+    private fun routeSingleStep(
+        command: String,
+        service: AgentAccessibilityService
+    ): RouteResult {
+        val lower = command.lowercase().replace(Regex("\\s+"), " ")
         val isMultiStep = lower.contains(" and ") || lower.contains(" then ") || lower.contains(",")
 
         if (!isMultiStep) {
-            handleLayer1(trimmed, lower, service)?.let { return it }
-            handleLayer2(trimmed, lower, service)?.let { return it }
+            handleLayer1(command, lower, service)?.let { return it }
+            handleLayer2(command, lower, service)?.let { return it }
         }
+        return RouteResult.NotHandled
+    }
 
-        return handleMultiStepPreExecution(trimmed, service)
+    private fun handleRemember(
+        original: String,
+        context: Context
+    ): RouteResult? {
+        val match = REMEMBER_REGEX.matchEntire(original) ?: return null
+        val key = match.groupValues[1].trim()
+        val value = match.groupValues[2].trim().trimEnd('.', '!', '?')
+        if (key.isEmpty() || value.isEmpty()) {
+            return null
+        }
+        PersonalMemory.remember(context, key, value)
+        return RouteResult.Handled("Got it, I'll remember that $key is $value.")
+    }
+
+    private suspend fun handleRoutine(
+        original: String,
+        service: AgentAccessibilityService
+    ): RouteResult? {
+        val routine = RoutineManager.findMatch(service, original) ?: return null
+        for ((index, subCommand) in routine.commands.withIndex()) {
+            val resolvedSub = PersonalMemory.resolveAliases(service, subCommand)
+            routeSingleStep(resolvedSub, service)
+            if (index < routine.commands.lastIndex) {
+                delay(ROUTINE_STEP_DELAY_MS)
+            }
+        }
+        return RouteResult.Handled("Ran routine: ${routine.triggerPhrase}.")
     }
 
     private fun handleLayer1(
@@ -93,11 +164,23 @@ class LocalCommandRouter {
         lower: String,
         service: AgentAccessibilityService
     ): RouteResult? {
+        if (BACK_PHRASES.contains(lower)) {
+            return if (service.executeAction { pressBack() }) {
+                RouteResult.Handled("Navigated back.")
+            } else {
+                RouteResult.NotHandled
+            }
+        }
+
+        if (isGoHomeCommand(lower)) {
+            return if (service.executeAction { pressHome() }) {
+                RouteResult.Handled("Returned to home screen.")
+            } else {
+                RouteResult.NotHandled
+            }
+        }
+
         return when (lower) {
-            "go back", "back" ->
-                if (service.executeAction { pressBack() }) RouteResult.Handled("Navigated back.") else RouteResult.NotHandled
-            "go home", "home" ->
-                if (service.executeAction { pressHome() }) RouteResult.Handled("Navigated home.") else RouteResult.NotHandled
             "recent apps", "recents", "open recent apps", "show recent apps" ->
                 if (service.executeAction { openRecents() }) RouteResult.Handled("Opened recent apps.") else RouteResult.NotHandled
             "notifications", "open notifications", "show notifications" ->
@@ -110,6 +193,16 @@ class LocalCommandRouter {
                 if (service.executeAction { lockScreen() }) RouteResult.Handled("Locked screen.") else RouteResult.NotHandled
             else -> null
         }
+    }
+
+    private fun isGoHomeCommand(lower: String): Boolean {
+        if (HOME_REGEX.matches(lower)) {
+            return true
+        }
+        val closeMatch = CLOSE_APP_REGEX.matchEntire(lower) ?: return false
+        val target = closeMatch.groupValues[1].trim()
+        if (target.isEmpty()) return false
+        return target !in IN_APP_CLOSE_NOUNS
     }
 
     private fun handleSettings(
@@ -696,6 +789,12 @@ class LocalCommandRouter {
     companion object {
         private const val TAG = "VoiceAgent"
         private const val APP_LAUNCH_SETTLE_MS = 1200L
+        private const val ROUTINE_STEP_DELAY_MS = 250L
+
+        private val REMEMBER_REGEX = Regex(
+            "^(?:remember\\s+that|remember)\\s+(.+?)\\s+is\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        )
 
         private val FLASHLIGHT_WORD_REGEX = Regex("\\b(flashlight|torch)\\b")
         private val ON_WORD_REGEX = Regex("\\bon\\b")
@@ -720,5 +819,24 @@ class LocalCommandRouter {
         private val OPEN_APP_REGEX = Regex("^(?:open|launch)\\s+(.+)$", RegexOption.IGNORE_CASE)
         private val TAP_REGEX = Regex("^(?:tap|click|press)\\s+(.+)$", RegexOption.IGNORE_CASE)
         private val TYPE_REGEX = Regex("^(?:type|write)\\s+(.+)$", RegexOption.IGNORE_CASE)
+
+        private val BACK_PHRASES = setOf(
+            "back",
+            "go back",
+            "navigate back",
+            "previous screen"
+        )
+
+        private val HOME_REGEX = Regex(
+            "^(?:(?:i\\s+want\\s+you\\s+to\\s+|please\\s+)?(?:go|go\\s+back|return|take\\s+me|back)\\s+to\\s+(?:my\\s+|the\\s+)?(?:(?:mobile|phone|device)\\s+)?home(?:\\s+screen)?|go\\s+home|home|home\\s+screen|mobile\\s+home\\s+screen|device\\s+home)$"
+        )
+
+        private val CLOSE_APP_REGEX = Regex("^(?:close|exit|minimize|leave)\\s+(?:the\\s+)?(.+)$")
+
+        private val IN_APP_CLOSE_NOUNS = setOf(
+            "tab", "tabs", "popup", "pop-up", "dialog", "ad", "ads",
+            "menu", "keyboard", "drawer", "chat", "message", "note",
+            "window", "panel", "sheet", "search", "notification", "notifications"
+        )
     }
 }

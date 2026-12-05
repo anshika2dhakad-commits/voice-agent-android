@@ -23,7 +23,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
@@ -57,6 +59,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voiceagent.app.accessibility.AgentAccessibilityService
 import com.voiceagent.app.brain.AgentController
+import com.voiceagent.app.memory.CustomRoutine
+import com.voiceagent.app.memory.LearnedSkill
+import com.voiceagent.app.memory.PersonalMemory
+import com.voiceagent.app.memory.RoutineManager
+import com.voiceagent.app.memory.SkillCache
 import com.voiceagent.app.voice.FloatingOverlayService
 import com.voiceagent.app.voice.WakeModelState
 import com.voiceagent.app.voice.WakeWordManager
@@ -122,6 +129,22 @@ private fun VoiceAgentScreen(agentController: AgentController) {
     val isOverlayRunning by FloatingOverlayService.isRunning.collectAsStateWithLifecycle()
     val wakeModelState by WakeWordManager.modelState.collectAsStateWithLifecycle()
     val isModelReadyOnDisk = remember(wakeModelState) { WakeWordManager.isModelReady(context) }
+
+    val learnedSkills by SkillCache.skillsFlow.collectAsStateWithLifecycle()
+    val personalMemories by PersonalMemory.memoryFlow.collectAsStateWithLifecycle()
+    val customRoutines by RoutineManager.routinesFlow.collectAsStateWithLifecycle()
+
+    var memorySectionExpanded by remember { mutableStateOf(false) }
+    var showSkillsList by remember { mutableStateOf(false) }
+    var showAddRoutineDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            SkillCache.loadSkills(context)
+            PersonalMemory.loadAll(context)
+            RoutineManager.loadRoutines(context)
+        }
+    }
 
     val micLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -461,6 +484,28 @@ private fun VoiceAgentScreen(agentController: AgentController) {
 
         HorizontalDivider()
 
+        MemoryAndShortcutsSection(
+            expanded = memorySectionExpanded,
+            onToggleExpanded = { memorySectionExpanded = !memorySectionExpanded },
+            skills = learnedSkills,
+            showSkills = showSkillsList,
+            onToggleShowSkills = { showSkillsList = !showSkillsList },
+            onDeleteSkill = { skillId ->
+                scope.launch(Dispatchers.IO) { SkillCache.deleteSkill(context, skillId) }
+            },
+            memories = personalMemories,
+            onDeleteMemory = { key ->
+                scope.launch(Dispatchers.IO) { PersonalMemory.forget(context, key) }
+            },
+            routines = customRoutines,
+            onOpenAddRoutine = { showAddRoutineDialog = true },
+            onDeleteRoutine = { trigger ->
+                scope.launch(Dispatchers.IO) { RoutineManager.deleteRoutine(context, trigger) }
+            }
+        )
+
+        HorizontalDivider()
+
         OutlinedButton(
             onClick = {
                 isParsing = true
@@ -503,6 +548,238 @@ private fun VoiceAgentScreen(agentController: AgentController) {
             )
         }
     }
+
+    if (showAddRoutineDialog) {
+        AddRoutineDialog(
+            onDismiss = { showAddRoutineDialog = false },
+            onSave = { trigger, commands ->
+                showAddRoutineDialog = false
+                scope.launch(Dispatchers.IO) {
+                    RoutineManager.saveRoutine(context, trigger, commands)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun MemoryAndShortcutsSection(
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    skills: List<LearnedSkill>,
+    showSkills: Boolean,
+    onToggleShowSkills: () -> Unit,
+    onDeleteSkill: (String) -> Unit,
+    memories: Map<String, String>,
+    onDeleteMemory: (String) -> Unit,
+    routines: List<CustomRoutine>,
+    onOpenAddRoutine: () -> Unit,
+    onDeleteRoutine: (String) -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Memory & Shortcuts",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "${skills.size} skills • ${memories.size} memories • ${routines.size} routines",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                TextButton(onClick = onToggleExpanded) {
+                    Text(text = if (expanded) "Hide" else "Show")
+                }
+            }
+
+            if (expanded) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Learned Skills (${skills.size})",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    TextButton(
+                        onClick = onToggleShowSkills,
+                        enabled = skills.isNotEmpty()
+                    ) {
+                        Text(text = if (showSkills) "Hide Skills" else "View Skills")
+                    }
+                }
+
+                if (showSkills) {
+                    skills.forEach { skill ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = skill.pattern,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = "${skill.steps.size} steps • used ${skill.useCount}x",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            TextButton(onClick = { onDeleteSkill(skill.id) }) {
+                                Text(text = "Delete")
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+
+                Text(
+                    text = "Personal Memories (${memories.size})",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                if (memories.isEmpty()) {
+                    Text(
+                        text = "Say \"remember that mom is Maa\" to teach an alias.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    memories.entries.forEach { (key, value) ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "$key → $value",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { onDeleteMemory(key) }) {
+                                Text(text = "Delete")
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Offline Routines (${routines.size})",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    OutlinedButton(onClick = onOpenAddRoutine) {
+                        Text(text = "Add Routine")
+                    }
+                }
+
+                routines.forEach { routine ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "\"${routine.triggerPhrase}\"",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = routine.commands.joinToString(", "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        TextButton(onClick = { onDeleteRoutine(routine.triggerPhrase) }) {
+                            Text(text = "Delete")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddRoutineDialog(
+    onDismiss: () -> Unit,
+    onSave: (trigger: String, commands: List<String>) -> Unit
+) {
+    var trigger by remember { mutableStateOf("") }
+    var commandsInput by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Add Offline Routine") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = trigger,
+                    onValueChange = { trigger = it },
+                    label = { Text("Trigger Phrase") },
+                    placeholder = { Text("good night") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = commandsInput,
+                    onValueChange = { commandsInput = it },
+                    label = { Text("Commands (comma-separated)") },
+                    placeholder = { Text("mute, set alarm for 6:30 am") },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val parsedCommands = commandsInput.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    if (trigger.isNotBlank() && parsedCommands.isNotEmpty()) {
+                        onSave(trigger.trim(), parsedCommands)
+                    }
+                },
+                enabled = trigger.isNotBlank() && commandsInput.isNotBlank()
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable

@@ -3,6 +3,10 @@ package com.voiceagent.app.brain
 import android.os.SystemClock
 import android.util.Log
 import com.voiceagent.app.accessibility.AgentAccessibilityService
+import com.voiceagent.app.memory.PersonalMemory
+import com.voiceagent.app.memory.SkillCache
+import com.voiceagent.app.memory.SkillMatch
+import com.voiceagent.app.memory.SkillStep
 import com.voiceagent.app.safety.SafetyGuard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -45,8 +49,8 @@ data class AgentUiState(
 )
 
 /**
- * Orchestrates the Observe -> Think -> Act loop on [Dispatchers.IO] with
- * multi-action batching and event-driven UI settle detection.
+ * Orchestrates local routing, 0-API [SkillCache] replay with Gemini self-healing,
+ * and the Observe -> Think -> Act loop on [Dispatchers.IO].
  */
 class AgentController(
     private val geminiClient: GeminiClient = GeminiClient(),
@@ -61,18 +65,31 @@ class AgentController(
     val events: SharedFlow<AgentEvent> = _events.asSharedFlow()
 
     private val stepHistory = mutableListOf<String>()
+    private val recordedSkillSteps = mutableListOf<SkillStep>()
+
     private var currentApiKey: String = ""
     private var currentGoal: String = ""
+    private var originalGoalForLearning: String = ""
     private var lastAskedQuestion: String = ""
     private var stepsExecutedInTask: Int = 0
     private var confirmedNodeId: Int? = null
+    private var isReplayingSkill: Boolean = false
     private var pendingConfirmClick: PendingClick? = null
+    private var pendingSkillConfirm: PendingSkillClick? = null
     private var activeJob: Job? = null
 
     private data class PendingClick(
         val step: Int,
         val modelUsed: String,
         val action: AgentAction.Click
+    )
+
+    private data class PendingSkillClick(
+        val match: SkillMatch,
+        val stepIndex: Int,
+        val nodeId: Int,
+        val label: String,
+        val resolvedGoal: String
     )
 
     private data class ActionExecutionOutcome(
@@ -100,6 +117,7 @@ class AgentController(
         resetTaskState()
         currentApiKey = trimmedKey
         currentGoal = trimmedGoal
+        originalGoalForLearning = trimmedGoal
 
         _uiState.value = AgentUiState(
             isRunning = true,
@@ -111,7 +129,7 @@ class AgentController(
         )
 
         activeJob = controllerScope.launch {
-            runCommand(apiKey = trimmedKey, goal = trimmedGoal)
+            runCommand(apiKey = trimmedKey, rawGoal = trimmedGoal)
         }
     }
 
@@ -125,7 +143,7 @@ class AgentController(
             setIdleError("Enter a reply before resuming.")
             return
         }
-        if (currentGoal.isEmpty() || currentApiKey.isEmpty()) {
+        if (currentGoal.isEmpty() && pendingSkillConfirm == null) {
             setIdleError("No paused task to resume.")
             return
         }
@@ -141,6 +159,7 @@ class AgentController(
             activeJob?.cancel()
             activeJob = null
             pendingConfirmClick = null
+            pendingSkillConfirm = null
             confirmedNodeId = null
             lastAskedQuestion = ""
             Log.i(TAG, "Loop cancelled on user refusal: $trimmedReply")
@@ -164,7 +183,9 @@ class AgentController(
             return
         }
 
+        val skillPending = pendingSkillConfirm
         val confirmedPending = pendingConfirmClick
+        pendingSkillConfirm = null
         pendingConfirmClick = null
         lastAskedQuestion = ""
         activeJob?.cancel()
@@ -180,6 +201,32 @@ class AgentController(
         }
 
         activeJob = controllerScope.launch {
+            if (skillPending != null && isAffirmativeReply(trimmedReply)) {
+                val clicked = service.executeAction { clickById(skillPending.nodeId) }
+                if (clicked) {
+                    val line = "Step [skill] [OK]: click(${skillPending.label})"
+                    Log.i(TAG, line)
+                    stepHistory.add("click(${skillPending.label}) -> OK")
+                    recordedSkillSteps.add(SkillStep(SkillCache.ACTION_CLICK_LABEL, skillPending.label, ""))
+                    appendLog(line)
+                    waitForUiSettle(service, minWaitMs = 250L, maxWaitMs = 900L)
+                    replaySkill(
+                        apiKey = currentApiKey,
+                        resolvedGoal = skillPending.resolvedGoal,
+                        skillMatch = skillPending.match,
+                        startIndex = skillPending.stepIndex + 1,
+                        service = service
+                    )
+                } else {
+                    handOffSkillToGemini(
+                        apiKey = currentApiKey,
+                        resolvedGoal = skillPending.resolvedGoal,
+                        failedStep = skillPending.label
+                    )
+                }
+                return@launch
+            }
+
             if (confirmedPending != null && isAffirmativeReply(trimmedReply)) {
                 confirmedNodeId = confirmedPending.action.id
                 val outcome = executeClickAction(
@@ -200,6 +247,10 @@ class AgentController(
             }
 
             if (isActive) {
+                if (currentApiKey.isEmpty()) {
+                    finishWithError("Enter and save your Gemini API key first.")
+                    return@launch
+                }
                 runLoop(apiKey = currentApiKey, goal = currentGoal)
             }
         }
@@ -237,59 +288,289 @@ class AgentController(
 
     private fun resetTaskState() {
         stepHistory.clear()
+        recordedSkillSteps.clear()
         stepsExecutedInTask = 0
         lastAskedQuestion = ""
+        originalGoalForLearning = ""
         confirmedNodeId = null
+        isReplayingSkill = false
         pendingConfirmClick = null
+        pendingSkillConfirm = null
     }
 
-    private suspend fun CoroutineScope.runCommand(apiKey: String, goal: String) {
-        val routeResult = try {
-            localRouter.route(goal)
+    private suspend fun CoroutineScope.runCommand(apiKey: String, rawGoal: String) {
+        val service = AgentAccessibilityService.instance
+        if (service == null) {
+            finishWithError("Accessibility Service disconnected.")
+            return
+        }
+
+        val localResult = try {
+            localRouter.routeLocalOnly(rawGoal, service)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "LocalCommandRouter failed for '$goal'", e)
+            Log.e(TAG, "LocalCommandRouter failed for '$rawGoal'", e)
             RouteResult.NotHandled
         }
 
         if (!isActive) return
 
-        when (routeResult) {
+        if (localResult is RouteResult.Handled) {
+            val line = "Step 0 [local] [OK]: ${localResult.message}"
+            Log.i(TAG, line)
+            appendLog(line)
+            _uiState.update {
+                it.copy(
+                    isRunning = false,
+                    statusText = localResult.message,
+                    shortStatus = localResult.message
+                )
+            }
+            _events.tryEmit(AgentEvent.Done(localResult.message))
+            return
+        }
+
+        val resolvedGoal = PersonalMemory.resolveAliases(service, rawGoal)
+        originalGoalForLearning = resolvedGoal
+        currentGoal = resolvedGoal
+
+        val skillMatch = try {
+            SkillCache.findMatch(service, resolvedGoal)
+        } catch (e: Exception) {
+            Log.e(TAG, "SkillCache lookup failed", e)
+            null
+        }
+
+        if (skillMatch != null) {
+            replaySkill(
+                apiKey = apiKey,
+                resolvedGoal = resolvedGoal,
+                skillMatch = skillMatch,
+                startIndex = 0,
+                service = service
+            )
+            return
+        }
+
+        val preExecResult = try {
+            localRouter.tryPreExecuteOpen(resolvedGoal, service)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Smart pre-execution failed for '$resolvedGoal'", e)
+            RouteResult.NotHandled
+        }
+
+        if (!isActive) return
+
+        when (preExecResult) {
             is RouteResult.Handled -> {
-                val line = "Step 0 [local] [OK]: ${routeResult.message}"
+                val line = "Step 0 [local] [OK]: ${preExecResult.message}"
                 Log.i(TAG, line)
                 appendLog(line)
                 _uiState.update {
                     it.copy(
                         isRunning = false,
-                        statusText = routeResult.message,
-                        shortStatus = routeResult.message
+                        statusText = preExecResult.message,
+                        shortStatus = preExecResult.message
                     )
                 }
-                _events.tryEmit(AgentEvent.Done(routeResult.message))
+                _events.tryEmit(AgentEvent.Done(preExecResult.message))
             }
             is RouteResult.PreExecutedAndContinue -> {
-                val line = "Step 0 [local] [OK]: ${routeResult.completedAction}"
+                val line = "Step 0 [local] [OK]: ${preExecResult.completedAction}"
                 Log.i(TAG, line)
-                stepHistory.add("${routeResult.completedAction} -> OK")
+                stepHistory.add("${preExecResult.completedAction} -> OK")
+                val openedName = preExecResult.completedAction
+                    .removePrefix("Opened ")
+                    .removeSuffix(" locally")
+                    .trim()
+                if (openedName.isNotEmpty()) {
+                    recordedSkillSteps.add(SkillStep(SkillCache.ACTION_OPEN_APP, openedName, ""))
+                }
                 appendLog(line)
                 if (apiKey.isEmpty()) {
                     finishWithError("Enter and save your Gemini API key first.")
                     return
                 }
-                _events.tryEmit(AgentEvent.Speak(routeResult.completedAction.removeSuffix(" locally")))
-                currentGoal = routeResult.remainingGoal
-                runLoop(apiKey = apiKey, goal = routeResult.remainingGoal)
+                _events.tryEmit(AgentEvent.Speak(preExecResult.completedAction.removeSuffix(" locally")))
+                currentGoal = preExecResult.remainingGoal
+                runLoop(apiKey = apiKey, goal = preExecResult.remainingGoal)
             }
             RouteResult.NotHandled -> {
                 if (apiKey.isEmpty()) {
                     finishWithError("Enter and save your Gemini API key first.")
                     return
                 }
-                runLoop(apiKey = apiKey, goal = goal)
+                runLoop(apiKey = apiKey, goal = resolvedGoal)
             }
         }
+    }
+
+    private suspend fun CoroutineScope.replaySkill(
+        apiKey: String,
+        resolvedGoal: String,
+        skillMatch: SkillMatch,
+        startIndex: Int,
+        service: AgentAccessibilityService
+    ) {
+        isReplayingSkill = true
+        val skill = skillMatch.skill
+        if (startIndex == 0) {
+            val startMsg = "Step [skill]: Replaying learned workflow (${skill.steps.size} steps, 0 API calls)..."
+            Log.i(TAG, startMsg)
+            appendLog(startMsg)
+        }
+
+        try {
+            for (index in startIndex until skill.steps.size) {
+                currentCoroutineContext().ensureActive()
+
+                val activeService = AgentAccessibilityService.instance
+                if (activeService == null) {
+                    finishWithError("Accessibility Service disconnected.")
+                    return
+                }
+                if (activeService.isBlockedScreen()) {
+                    stopForSafetyNotice(PRIVACY_PAUSE_MESSAGE, "Paused for privacy")
+                    return
+                }
+
+                val step = skill.steps[index]
+                updateStatus("Replaying step ${index + 1}/${skill.steps.size}...", "Replaying skill...")
+
+                when (step.action) {
+                    SkillCache.ACTION_OPEN_APP -> {
+                        val opened = activeService.executeAction { openApp(step.targetLabel) }
+                        if (!opened) {
+                            handOffSkillToGemini(apiKey, resolvedGoal, "open_app(${step.targetLabel})")
+                            return
+                        }
+                        recordSkillReplayStep("open_app(${step.targetLabel})", step)
+                        _events.tryEmit(AgentEvent.Speak("Opening ${step.targetLabel}"))
+                        waitForUiSettle(activeService, minWaitMs = 450L, maxWaitMs = 1200L)
+                    }
+                    SkillCache.ACTION_CLICK_LABEL -> {
+                        val nodeId = activeService.actionExecutor.findNodeIdByLabel(step.targetLabel)
+                        if (nodeId == null) {
+                            handOffSkillToGemini(apiKey, resolvedGoal, "click(${step.targetLabel})")
+                            return
+                        }
+                        if (SafetyGuard.isSensitiveAction(step.targetLabel)) {
+                            val question = "Should I tap ${step.targetLabel}?"
+                            pendingSkillConfirm = PendingSkillClick(
+                                match = skillMatch,
+                                stepIndex = index,
+                                nodeId = nodeId,
+                                label = step.targetLabel,
+                                resolvedGoal = resolvedGoal
+                            )
+                            lastAskedQuestion = question
+                            val logLine = "Step [skill] [safety]: Sensitive action '${step.targetLabel}' — asking confirmation."
+                            Log.i(TAG, logLine)
+                            appendLog(logLine)
+                            _uiState.update {
+                                it.copy(
+                                    isRunning = false,
+                                    awaitingUserReply = true,
+                                    pendingQuestion = question,
+                                    statusText = "Confirm: $question",
+                                    shortStatus = question
+                                )
+                            }
+                            _events.tryEmit(AgentEvent.AskUser(question))
+                            return
+                        }
+
+                        val clicked = activeService.executeAction { clickById(nodeId) }
+                        if (!clicked) {
+                            handOffSkillToGemini(apiKey, resolvedGoal, "click(${step.targetLabel})")
+                            return
+                        }
+                        recordSkillReplayStep("click(${step.targetLabel})", step)
+                        waitForUiSettle(activeService, minWaitMs = 250L, maxWaitMs = 900L)
+                    }
+                    SkillCache.ACTION_TYPE_INPUT -> {
+                        val valueToType = step.valueTemplate.replace("{var1}", skillMatch.extractedVar1)
+                        val inputId = activeService.actionExecutor.findInputNodeIdByLabel(step.targetLabel)
+                        if (inputId == null) {
+                            handOffSkillToGemini(apiKey, resolvedGoal, "type(${step.targetLabel})")
+                            return
+                        }
+                        val typed = activeService.executeAction { typeText(inputId, valueToType) }
+                        if (!typed) {
+                            handOffSkillToGemini(apiKey, resolvedGoal, "type($valueToType)")
+                            return
+                        }
+                        recordSkillReplayStep("type(\"$valueToType\")", step.copy(valueTemplate = valueToType))
+                        waitForUiSettle(activeService, minWaitMs = 250L, maxWaitMs = 900L)
+                    }
+                    SkillCache.ACTION_SCROLL -> {
+                        val scrolled = activeService.executeAction { scroll(step.targetLabel) }
+                        if (!scrolled) {
+                            handOffSkillToGemini(apiKey, resolvedGoal, "scroll(${step.targetLabel})")
+                            return
+                        }
+                        recordSkillReplayStep("scroll(${step.targetLabel})", step)
+                        waitForUiSettle(activeService, minWaitMs = 250L, maxWaitMs = 900L)
+                    }
+                    else -> {
+                        handOffSkillToGemini(apiKey, resolvedGoal, step.action)
+                        return
+                    }
+                }
+            }
+
+            SkillCache.incrementUseCount(service, skill.id)
+            val doneMsg = "Done (0-API skill replay)."
+            val doneLog = "Step [skill] [OK]: Replayed '${skill.pattern}' in 0 API calls."
+            Log.i(TAG, doneLog)
+            appendLog(doneLog)
+            _uiState.update {
+                it.copy(
+                    isRunning = false,
+                    awaitingUserReply = false,
+                    pendingQuestion = "",
+                    statusText = doneMsg,
+                    shortStatus = "Done"
+                )
+            }
+            _events.tryEmit(AgentEvent.Done("Done."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Skill replay failed unexpectedly", e)
+            handOffSkillToGemini(apiKey, resolvedGoal, e.message ?: "replay error")
+        } finally {
+            isReplayingSkill = false
+        }
+    }
+
+    private fun recordSkillReplayStep(summary: String, step: SkillStep) {
+        val line = "Step [skill] [OK]: $summary"
+        Log.d(TAG, line)
+        stepHistory.add("$summary -> OK")
+        recordedSkillSteps.add(step)
+        appendLog(line)
+    }
+
+    private suspend fun CoroutineScope.handOffSkillToGemini(
+        apiKey: String,
+        resolvedGoal: String,
+        failedStep: String
+    ) {
+        isReplayingSkill = false
+        val line = "Step [skill] [HEAL]: '$failedStep' not found — handing off to Gemini."
+        Log.w(TAG, line)
+        stepHistory.add("Skill replay could not complete '$failedStep'; continue from current screen.")
+        appendLog(line)
+        if (apiKey.isEmpty()) {
+            finishWithError("Skill step '$failedStep' failed and Gemini API key is empty.")
+            return
+        }
+        currentGoal = resolvedGoal
+        runLoop(apiKey = apiKey, goal = resolvedGoal)
     }
 
     private suspend fun CoroutineScope.runLoop(apiKey: String, goal: String) {
@@ -346,11 +627,13 @@ class AgentController(
                     null
                 }
 
+                val memorySummary = PersonalMemory.buildPromptSummary(service)
                 val userPrompt = AgentPrompts.buildUserPrompt(
                     goal = goal,
                     stepHistory = stepHistory,
                     compactScreen = compactScreen,
-                    extraHint = extraHint
+                    extraHint = extraHint,
+                    userMemorySummary = memorySummary
                 )
 
                 updateStatus("Step $step/$MAX_STEPS: Thinking...", "Thinking...")
@@ -462,6 +745,20 @@ class AgentController(
                 val msg = "Step $step/$MAX_STEPS [$modelUsed] Done: ${action.message}"
                 Log.i(TAG, msg)
                 appendLog(msg)
+
+                if (!isReplayingSkill && recordedSkillSteps.size >= 2) {
+                    val learned = SkillCache.learnFromExecution(
+                        context = service,
+                        goal = originalGoalForLearning.ifEmpty { currentGoal },
+                        steps = recordedSkillSteps
+                    )
+                    if (learned != null) {
+                        val learnLine = "Learned skill saved: \"${learned.pattern}\" (${learned.steps.size} steps)"
+                        Log.i(TAG, learnLine)
+                        appendLog(learnLine)
+                    }
+                }
+
                 _uiState.update {
                     it.copy(
                         isRunning = false,
@@ -503,6 +800,7 @@ class AgentController(
                 val success = service.executeAction { openApp(action.appName) }
                 recordStep(step, modelUsed, "open_app(${action.appName}) — ${action.reason}", action.reason, success)
                 if (success) {
+                    recordedSkillSteps.add(SkillStep(SkillCache.ACTION_OPEN_APP, action.appName, ""))
                     _events.tryEmit(AgentEvent.Speak("Opening ${action.appName}"))
                 }
                 ActionExecutionOutcome(StepOutcome.SETTLE_OPEN, succeeded = success)
@@ -514,14 +812,36 @@ class AgentController(
             }
             is AgentAction.Click -> executeClickAction(step, modelUsed, action, service)
             is AgentAction.Type -> {
+                val inputLabel = try {
+                    service.actionExecutor.getInputHintOrLabel(action.id)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to read input hint for node ${action.id}", e)
+                    ""
+                }
                 val success = service.executeAction { typeText(action.id, action.text) }
                 recordStep(step, modelUsed, "type(#${action.id}, \"${action.text}\") — ${action.reason}", action.reason, success)
+                if (success) {
+                    recordedSkillSteps.add(SkillStep(SkillCache.ACTION_TYPE_INPUT, inputLabel, action.text))
+                }
                 ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
             }
             is AgentAction.Scroll -> {
                 val success = service.executeAction { scroll(action.direction) }
                 recordStep(step, modelUsed, "scroll(${action.direction}) — ${action.reason}", action.reason, success)
+                if (success) {
+                    recordedSkillSteps.add(SkillStep(SkillCache.ACTION_SCROLL, action.direction, ""))
+                }
                 ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
+            }
+            is AgentAction.GoBack -> {
+                val success = service.executeAction { pressBack() }
+                recordStep(step, modelUsed, "go_back — ${action.reason}", action.reason, success)
+                ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
+            }
+            is AgentAction.GoHome -> {
+                val success = service.executeAction { pressHome() }
+                recordStep(step, modelUsed, "go_home — ${action.reason}", action.reason, success)
+                ActionExecutionOutcome(StepOutcome.SETTLE_OPEN, succeeded = success)
             }
         }
     }
@@ -568,6 +888,9 @@ class AgentController(
 
         val success = service.executeAction { clickById(action.id) }
         recordStep(step, modelUsed, "click(#${action.id}) — ${action.reason}", action.reason, success)
+        if (success && !isInstallClick && clickedLabel.isNotBlank()) {
+            recordedSkillSteps.add(SkillStep(SkillCache.ACTION_CLICK_LABEL, clickedLabel, ""))
+        }
         return if (success && isInstallClick) {
             ActionExecutionOutcome(watchPlayStoreInstall(), succeeded = true)
         } else {

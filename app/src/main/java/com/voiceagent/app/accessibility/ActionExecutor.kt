@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
 import com.voiceagent.app.safety.SafetyGuard
+import org.json.JSONArray
 
 /**
  * Result of matching the longest installed app name at the beginning of a spoken command.
@@ -152,6 +153,101 @@ class ActionExecutor(
         } catch (e: Exception) {
             Log.e(TAG, "Failed to read label for node $id", e)
             ""
+        }
+    }
+
+    /**
+     * Returns the hint, contentDescription, or text of an input node [id].
+     */
+    fun getInputHintOrLabel(id: Int): String {
+        val node = treeParser.getNode(id) ?: return ""
+        return try {
+            val hint = node.hintText?.toString()?.trim().orEmpty()
+            if (hint.isNotEmpty()) hint else extractNodeLabel(node, depth = 0)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to read input hint for node $id", e)
+            ""
+        }
+    }
+
+    /**
+     * Refreshes the active UI tree and finds a node ID matching [targetLabel] by text or desc.
+     */
+    fun findNodeIdByLabel(targetLabel: String): Int? {
+        val query = targetLabel.trim()
+        if (query.isEmpty()) return null
+
+        return try {
+            val array = JSONArray(service.captureScreenJson())
+            var containsMatchId: Int? = null
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val id = obj.optInt("id", -1)
+                if (id <= 0) continue
+
+                val text = obj.optString("text").trim()
+                val desc = obj.optString("desc").trim()
+                if (text.equals(query, ignoreCase = true) || desc.equals(query, ignoreCase = true)) {
+                    return id
+                }
+                if (containsMatchId == null && query.length >= 2 &&
+                    (text.contains(query, ignoreCase = true) || desc.contains(query, ignoreCase = true))
+                ) {
+                    containsMatchId = id
+                }
+            }
+            containsMatchId
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to find node ID by label '$targetLabel'", e)
+            null
+        }
+    }
+
+    /**
+     * Refreshes the active UI tree and finds an editable input node ID matching [targetLabel]
+     * (or the first visible input node if [targetLabel] is empty).
+     */
+    fun findInputNodeIdByLabel(targetLabel: String): Int? {
+        val query = targetLabel.trim()
+        return try {
+            val array = JSONArray(service.captureScreenJson())
+            var firstInputId: Int? = null
+            var containsInputId: Int? = null
+
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                if (obj.optString("type") != "input") continue
+                val id = obj.optInt("id", -1)
+                if (id <= 0) continue
+
+                if (firstInputId == null) {
+                    firstInputId = id
+                }
+                if (query.isEmpty()) {
+                    return id
+                }
+
+                val hint = obj.optString("hint").trim()
+                val text = obj.optString("text").trim()
+                val desc = obj.optString("desc").trim()
+                if (hint.equals(query, ignoreCase = true) ||
+                    desc.equals(query, ignoreCase = true) ||
+                    text.equals(query, ignoreCase = true)
+                ) {
+                    return id
+                }
+                if (containsInputId == null &&
+                    (hint.contains(query, ignoreCase = true) ||
+                        desc.contains(query, ignoreCase = true) ||
+                        text.contains(query, ignoreCase = true))
+                ) {
+                    containsInputId = id
+                }
+            }
+            containsInputId ?: firstInputId
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to find input node ID by label '$targetLabel'", e)
+            null
         }
     }
 

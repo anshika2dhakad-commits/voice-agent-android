@@ -12,6 +12,8 @@ sealed class AgentAction {
     data class Click(val id: Int, val reason: String) : AgentAction()
     data class Type(val id: Int, val text: String, val reason: String) : AgentAction()
     data class Scroll(val direction: String, val reason: String) : AgentAction()
+    data class GoBack(val reason: String) : AgentAction()
+    data class GoHome(val reason: String) : AgentAction()
     data class Wait(val seconds: Int, val reason: String) : AgentAction()
     data class AskUser(val message: String) : AgentAction()
     data class Done(val message: String) : AgentAction()
@@ -42,6 +44,8 @@ object AgentPrompts {
         - {"action": "click", "id": 4, "reason": "Selecting Rahul"}
         - {"action": "type", "id": 7, "text": "500", "reason": "Entering amount"}
         - {"action": "scroll", "direction": "down", "reason": "Looking for item"}
+        - {"action": "go_back", "reason": "Navigating back one screen"}
+        - {"action": "go_home", "reason": "Exiting app to device home screen"}
         - {"action": "wait", "seconds": 5, "reason": "Waiting for load"}
         - {"action": "ask_user", "message": "Should I tap Save?"}
         - {"action": "done", "message": "Entry added."}
@@ -50,11 +54,14 @@ object AgentPrompts {
         - Output ONLY raw JSON. No markdown, no code fences, no extra prose.
         - Only use element "id" numbers visible in the Current Screen list.
         - Batch 2-3 sequential actions when they safely execute on the SAME visible screen (e.g., `type` into an input followed by `click` on Search/Next/Save, or `type` title then `type` body).
-        - Use a SINGLE-item "actions" array for `open_app`, `open_play_store`, `scroll`, `wait`, `ask_user`, or `done` (since the screen will change or stop).
+        - Use a SINGLE-item "actions" array for `open_app`, `open_play_store`, `scroll`, `go_back`, `go_home`, `wait`, `ask_user`, or `done` (since the screen will change or stop).
+        - Use `go_home` whenever the user wants to close/exit an app or return to the phone's home screen—do NOT click an in-app back button or return `done` while still inside an app.
+        - Use `go_back` to press the Android system Back button.
         - Use `open_app` if the target app is not on screen. If `open_app` fails because it is not installed, do NOT guess alternate names more than once—immediately use `ask_user` to ask whether to install from Play Store.
         - If user agrees to install, call `open_play_store`, tap Install, use `wait` (1-10s) if needed, then tap Open.
         - If a login or account-picker appears, use `ask_user` to ask which email ID to select.
         - Do NOT ask unnecessary or repetitive questions. Only use `ask_user` when genuinely required (confirming Play Store install, choosing a login email, or confirming a sensitive action like Pay/Send/Delete/Save).
+        - Use User Memory (preferred email, aliases, favorite apps) directly instead of asking the user again.
         - Always strictly obey the user's latest reply. Never assume a condition changed unless the screen or user explicitly confirms it.
     """.trimIndent()
 
@@ -65,12 +72,19 @@ object AgentPrompts {
         goal: String,
         stepHistory: List<String>,
         compactScreen: String,
-        extraHint: String? = null
+        extraHint: String? = null,
+        userMemorySummary: String = ""
     ): String {
         val historyBlock = if (stepHistory.isEmpty()) {
             "None yet"
         } else {
             stepHistory.mapIndexed { index, item -> "${index + 1}. $item" }.joinToString("\n")
+        }
+
+        val memorySection = if (userMemorySummary.isBlank()) {
+            ""
+        } else {
+            "\nUser Memory:\n$userMemorySummary\n"
         }
 
         val hintSection = if (extraHint.isNullOrBlank()) {
@@ -81,7 +95,7 @@ object AgentPrompts {
 
         return """
             User Goal: $goal
-
+            $memorySection
             Step History:
             $historyBlock
             $hintSection
@@ -165,6 +179,12 @@ object AgentPrompts {
                     reason = json.optString("reason", "Scrolling $direction")
                 )
             }
+            "go_back" -> AgentAction.GoBack(
+                reason = json.optString("reason", "Going back")
+            )
+            "go_home" -> AgentAction.GoHome(
+                reason = json.optString("reason", "Going to device home screen")
+            )
             "wait" -> {
                 val rawSeconds = json.optInt("seconds", 3)
                 val cappedSeconds = rawSeconds.coerceIn(1, MAX_WAIT_SECONDS)
