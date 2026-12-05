@@ -12,18 +12,20 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -36,18 +38,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voiceagent.app.accessibility.AgentAccessibilityService
+import com.voiceagent.app.brain.AgentController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Minimal Phase 1 setup and verification screen for Accessibility Service and UI tree parsing.
+ * Main setup and testing screen for Accessibility permissions and Phase 2 Gemini agent control.
  */
 class MainActivity : ComponentActivity() {
 
@@ -59,23 +65,37 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    Phase1Screen()
+                    VoiceAgentScreen(agentController = sharedAgentController)
                 }
             }
         }
     }
+
+    companion object {
+        private val sharedAgentController = AgentController()
+    }
 }
 
 @Composable
-private fun Phase1Screen() {
+private fun VoiceAgentScreen(agentController: AgentController) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
+    val prefs = remember(context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
     var isServiceEnabled by remember { mutableStateOf(isAccessibilityServiceEnabled(context)) }
+    var apiKey by remember { mutableStateOf(prefs.getString(KEY_API_KEY, "").orEmpty()) }
+    var showApiKey by remember { mutableStateOf(false) }
+    var commandText by remember { mutableStateOf("") }
+    var replyText by remember { mutableStateOf("") }
+
     var isParsing by remember { mutableStateOf(false) }
-    var statusMessage by remember { mutableStateOf("Ready to test screen parsing.") }
-    var lastJsonPreview by remember { mutableStateOf("") }
+    var parseStatus by remember { mutableStateOf("") }
+
+    val agentState by agentController.uiState.collectAsStateWithLifecycle()
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -94,22 +114,154 @@ private fun Phase1Screen() {
             .fillMaxSize()
             .padding(20.dp)
             .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = "Voice Agent (Phase 1)",
+            text = "Voice Agent (Phase 2)",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.SemiBold
         )
 
         AccessibilityStatusBadge(enabled = isServiceEnabled)
 
-        Button(
+        OutlinedButton(
             onClick = { openAccessibilitySettings(context) },
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(text = "Open Accessibility Settings")
         }
+
+        HorizontalDivider()
+
+        OutlinedTextField(
+            value = apiKey,
+            onValueChange = { updated ->
+                apiKey = updated
+                prefs.edit().putString(KEY_API_KEY, updated.trim()).apply()
+            },
+            label = { Text("Gemini API Key") },
+            placeholder = { Text("Paste Google AI Studio key") },
+            singleLine = true,
+            visualTransformation = if (showApiKey) {
+                VisualTransformation.None
+            } else {
+                PasswordVisualTransformation()
+            },
+            trailingIcon = {
+                TextButton(onClick = { showApiKey = !showApiKey }) {
+                    Text(text = if (showApiKey) "Hide" else "Show")
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        OutlinedTextField(
+            value = commandText,
+            onValueChange = { commandText = it },
+            label = { Text("Test Command") },
+            placeholder = { Text("Open Keep Notes and write Buy milk") },
+            minLines = 2,
+            maxLines = 4,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = { agentController.start(apiKey = apiKey, goal = commandText) },
+                enabled = !agentState.isRunning,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(text = if (agentState.isRunning) "Running..." else "Run")
+            }
+
+            Button(
+                onClick = { agentController.stop() },
+                enabled = agentState.isRunning,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                ),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(text = "Stop")
+            }
+        }
+
+        Text(
+            text = "Status: ${agentState.statusText}",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium
+        )
+
+        if (agentState.awaitingUserReply && !agentState.isRunning) {
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Agent Question: ${agentState.pendingQuestion}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    OutlinedTextField(
+                        value = replyText,
+                        onValueChange = { replyText = it },
+                        label = { Text("Your Reply") },
+                        placeholder = { Text("Yes / email address") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        onClick = {
+                            val submitted = replyText
+                            replyText = ""
+                            agentController.submitReply(submitted)
+                        },
+                        enabled = replyText.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(text = "Reply")
+                    }
+                }
+            }
+        }
+
+        if (agentState.logs.isNotEmpty()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Live Step Log",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    agentState.logs.forEach { entry ->
+                        Text(
+                            text = entry,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider()
 
         OutlinedButton(
             onClick = {
@@ -117,62 +269,40 @@ private fun Phase1Screen() {
                 scope.launch {
                     try {
                         for (secondsLeft in 3 downTo 1) {
-                            statusMessage = "Capturing screen in ${secondsLeft}s... switch to target app now."
+                            parseStatus = "Capturing screen in ${secondsLeft}s..."
                             delay(1000L)
                         }
-
                         val service = AgentAccessibilityService.instance
                         if (service == null) {
-                            statusMessage = "Accessibility Service is not running. Enable it first."
-                            lastJsonPreview = ""
-                            Log.w(TAG, "Test Parse skipped: AgentAccessibilityService.instance is null")
+                            parseStatus = "Accessibility Service is not running."
+                            Log.w(TAG, "Test Parse skipped: service is null")
                         } else {
                             val json = withContext(Dispatchers.Default) {
                                 service.captureScreenJson()
                             }
                             Log.d(TAG, "Parsed UI JSON:\n$json")
-                            statusMessage = "Logged ${json.length} chars to Logcat (tag: $TAG)."
-                            lastJsonPreview = json
+                            parseStatus = "Logged ${json.length} chars to Logcat (tag: $TAG)."
                         }
                     } catch (e: Exception) {
                         Log.e(TAG, "Test Parse failed", e)
-                        statusMessage = "Test Parse failed: ${e.message ?: "unknown error"}"
+                        parseStatus = "Test Parse failed: ${e.message ?: "unknown error"}"
                     } finally {
                         isParsing = false
                     }
                 }
             },
-            enabled = !isParsing,
+            enabled = !isParsing && !agentState.isRunning,
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(text = if (isParsing) "Waiting 3s..." else "Test Parse (3s delay)")
         }
 
-        Text(
-            text = statusMessage,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        if (lastJsonPreview.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(4.dp))
+        if (parseStatus.isNotEmpty()) {
             Text(
-                text = "Last Captured JSON",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Medium
+                text = parseStatus,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                shape = MaterialTheme.shapes.medium,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = lastJsonPreview,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                    modifier = Modifier.padding(12.dp)
-                )
-            }
         }
     }
 }
@@ -248,3 +378,5 @@ private fun isAccessibilityServiceEnabled(context: Context): Boolean {
 }
 
 private const val TAG = "VoiceAgent"
+private const val PREFS_NAME = "voice_agent_prefs"
+private const val KEY_API_KEY = "gemini_api_key"

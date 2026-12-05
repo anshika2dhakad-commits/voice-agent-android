@@ -3,6 +3,7 @@ package com.voiceagent.app.accessibility
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
@@ -49,6 +50,75 @@ class ActionExecutor(
             true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to open app '$appName'", e)
+            false
+        }
+    }
+
+    /**
+     * Opens Google Play Store search results for [appName].
+     */
+    fun openPlayStore(appName: String): Boolean {
+        val query = appName.trim()
+        if (query.isEmpty()) {
+            Log.w(TAG, "openPlayStore called with blank app name")
+            return false
+        }
+
+        return try {
+            val uri = Uri.parse("https://play.google.com/store/search?q=${Uri.encode(query)}&c=apps")
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                setPackage("com.android.vending")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            service.startActivity(intent)
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to open Play Store for '$appName'", e)
+            false
+        }
+    }
+
+    /**
+     * Returns true if the active window belongs to [packageName].
+     */
+    fun isForegroundPackage(packageName: String): Boolean {
+        return try {
+            service.rootInActiveWindow?.packageName?.toString() == packageName
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to check foreground package", e)
+            false
+        }
+    }
+
+    /**
+     * Returns a short visible label (text or contentDescription) for the cached node [id].
+     */
+    fun getNodeLabel(id: Int): String {
+        val node = treeParser.getNode(id) ?: return ""
+        return try {
+            extractNodeLabel(node, depth = 0)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to read label for node $id", e)
+            ""
+        }
+    }
+
+    /**
+     * Finds an enabled, visible button/node matching any exact case-insensitive label in [targets]
+     * from the current window and clicks it.
+     */
+    fun clickEnabledButtonByText(targets: Set<String>): Boolean {
+        val root = service.rootInActiveWindow ?: return false
+        val normalizedTargets = targets.map { it.trim().lowercase() }.toSet()
+        return try {
+            val match = findEnabledNodeByExactText(root, normalizedTargets, depth = 0) ?: return false
+            val clickable = findClickableTarget(match) ?: return false
+            if (!clickable.isEnabled) {
+                return false
+            }
+            clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to click enabled button by text", e)
             false
         }
     }
@@ -137,23 +207,29 @@ class ActionExecutor(
     /**
      * Performs the system Back action.
      */
-    fun pressBack(): Boolean {
-        return try {
-            service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to press back", e)
-            false
-        }
-    }
+    fun pressBack(): Boolean = performGlobal(AccessibilityService.GLOBAL_ACTION_BACK, "back")
 
     /**
      * Performs the system Home action.
      */
-    fun pressHome(): Boolean {
+    fun pressHome(): Boolean = performGlobal(AccessibilityService.GLOBAL_ACTION_HOME, "home")
+
+    /**
+     * Opens the system Recent Apps overview.
+     */
+    fun openRecents(): Boolean = performGlobal(AccessibilityService.GLOBAL_ACTION_RECENTS, "recents")
+
+    /**
+     * Expands the system Notifications shade.
+     */
+    fun openNotifications(): Boolean =
+        performGlobal(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS, "notifications")
+
+    private fun performGlobal(action: Int, label: String): Boolean {
         return try {
-            service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+            service.performGlobalAction(action)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to press home", e)
+            Log.e(TAG, "Failed to perform global action '$label'", e)
             false
         }
     }
@@ -165,11 +241,11 @@ class ActionExecutor(
     ): String? {
         var startsWithMatch: String? = null
         var containsMatch: String? = null
-        var packageMatch: String? = null
 
         for (info in apps) {
             val packageName = info.activityInfo?.packageName ?: continue
             val label = info.loadLabel(pm)?.toString()?.trim()?.lowercase().orEmpty()
+            if (label.isEmpty()) continue
 
             if (label == query) {
                 return packageName
@@ -177,15 +253,12 @@ class ActionExecutor(
             if (startsWithMatch == null && label.startsWith(query)) {
                 startsWithMatch = packageName
             }
-            if (containsMatch == null && (label.contains(query) || query.contains(label) && label.isNotEmpty())) {
+            if (containsMatch == null && label.contains(query)) {
                 containsMatch = packageName
-            }
-            if (packageMatch == null && packageName.lowercase().contains(query)) {
-                packageMatch = packageName
             }
         }
 
-        return startsWithMatch ?: containsMatch ?: packageMatch
+        return startsWithMatch ?: containsMatch
     }
 
     private fun findClickableTarget(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
@@ -208,6 +281,49 @@ class ActionExecutor(
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
             val match = findEditableTarget(child)
+            if (match != null) {
+                return match
+            }
+        }
+        return null
+    }
+
+    private fun extractNodeLabel(node: AccessibilityNodeInfo, depth: Int): String {
+        val direct = node.text?.toString()?.trim().orEmpty()
+            .ifEmpty { node.contentDescription?.toString()?.trim().orEmpty() }
+        if (direct.isNotEmpty() || depth >= 2) {
+            return direct
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val childLabel = extractNodeLabel(child, depth + 1)
+            if (childLabel.isNotEmpty()) {
+                return childLabel
+            }
+        }
+        return ""
+    }
+
+    private fun findEnabledNodeByExactText(
+        node: AccessibilityNodeInfo?,
+        normalizedTargets: Set<String>,
+        depth: Int
+    ): AccessibilityNodeInfo? {
+        if (node == null || depth > MAX_SCROLL_SEARCH_DEPTH || !node.isVisibleToUser) {
+            return null
+        }
+
+        val text = node.text?.toString()?.trim()?.lowercase().orEmpty()
+        val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+        if (node.isEnabled && (text in normalizedTargets || desc in normalizedTargets)) {
+            val clickable = findClickableTarget(node)
+            if (clickable != null && clickable.isEnabled) {
+                return clickable
+            }
+        }
+
+        for (i in 0 until node.childCount) {
+            val match = findEnabledNodeByExactText(node.getChild(i), normalizedTargets, depth + 1)
             if (match != null) {
                 return match
             }
