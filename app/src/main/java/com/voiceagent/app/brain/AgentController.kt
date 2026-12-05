@@ -10,12 +10,25 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+
+/**
+ * One-shot events emitted by [AgentController] for voice/overlay feedback.
+ */
+sealed class AgentEvent {
+    data class Speak(val text: String) : AgentEvent()
+    data class AskUser(val question: String) : AgentEvent()
+    data class Done(val message: String) : AgentEvent()
+    data class Error(val message: String) : AgentEvent()
+}
 
 /**
  * UI-observable state for the active agent loop.
@@ -25,6 +38,7 @@ data class AgentUiState(
     val awaitingUserReply: Boolean = false,
     val pendingQuestion: String = "",
     val statusText: String = "Idle",
+    val shortStatus: String = "Idle",
     val logs: List<String> = emptyList()
 )
 
@@ -39,6 +53,9 @@ class AgentController(
     private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _uiState = MutableStateFlow(AgentUiState())
     val uiState: StateFlow<AgentUiState> = _uiState.asStateFlow()
+
+    private val _events = MutableSharedFlow<AgentEvent>(extraBufferCapacity = 16)
+    val events: SharedFlow<AgentEvent> = _events.asSharedFlow()
 
     private val stepHistory = mutableListOf<String>()
     private var currentApiKey: String = ""
@@ -75,6 +92,7 @@ class AgentController(
             awaitingUserReply = false,
             pendingQuestion = "",
             statusText = "Starting: $trimmedGoal",
+            shortStatus = "Starting...",
             logs = listOf("Goal: $trimmedGoal")
         )
 
@@ -116,9 +134,11 @@ class AgentController(
                     isRunning = false,
                     awaitingUserReply = false,
                     pendingQuestion = "",
-                    statusText = "Cancelled as requested."
+                    statusText = "Cancelled as requested.",
+                    shortStatus = "Cancelled"
                 )
             }
+            _events.tryEmit(AgentEvent.Done("Cancelled as requested."))
             return
         }
 
@@ -191,8 +211,13 @@ class AgentController(
                 Log.i(TAG, line)
                 appendLog(line)
                 _uiState.update {
-                    it.copy(isRunning = false, statusText = routeResult.message)
+                    it.copy(
+                        isRunning = false,
+                        statusText = routeResult.message,
+                        shortStatus = routeResult.message
+                    )
                 }
+                _events.tryEmit(AgentEvent.Done(routeResult.message))
             }
             is RouteResult.PreExecutedAndContinue -> {
                 val line = "Step 0 [local] [OK]: ${routeResult.completedAction}"
@@ -203,6 +228,7 @@ class AgentController(
                     finishWithError("Enter and save your Gemini API key first.")
                     return
                 }
+                _events.tryEmit(AgentEvent.Speak(routeResult.completedAction.removeSuffix(" locally")))
                 currentGoal = routeResult.remainingGoal
                 runLoop(apiKey = apiKey, goal = routeResult.remainingGoal)
             }
@@ -338,9 +364,11 @@ class AgentController(
                         isRunning = false,
                         awaitingUserReply = false,
                         pendingQuestion = "",
-                        statusText = action.message
+                        statusText = action.message,
+                        shortStatus = action.message
                     )
                 }
+                _events.tryEmit(AgentEvent.Done(action.message))
                 StepOutcome.STOP
             }
             is AgentAction.AskUser -> {
@@ -353,27 +381,32 @@ class AgentController(
                         isRunning = false,
                         awaitingUserReply = true,
                         pendingQuestion = action.message,
-                        statusText = "Waiting for reply: ${action.message}"
+                        statusText = "Waiting for reply: ${action.message}",
+                        shortStatus = action.message
                     )
                 }
+                _events.tryEmit(AgentEvent.AskUser(action.message))
                 StepOutcome.STOP
             }
             is AgentAction.Wait -> {
                 val seconds = action.seconds.coerceIn(1, AgentPrompts.MAX_WAIT_SECONDS)
                 val summary = "wait(${seconds}s) — ${action.reason}"
-                recordStep(step, modelUsed, summary, success = true)
-                updateStatus("Waiting ${seconds}s: ${action.reason}")
+                recordStep(step, modelUsed, summary, action.reason, success = true)
+                updateStatus("Waiting ${seconds}s: ${action.reason}", "Waiting ${seconds}s...")
                 delay(seconds * 1000L)
                 StepOutcome.NEXT_NO_DELAY
             }
             is AgentAction.OpenApp -> {
                 val success = service.executeAction { openApp(action.appName) }
-                recordStep(step, modelUsed, "open_app(${action.appName}) — ${action.reason}", success)
+                recordStep(step, modelUsed, "open_app(${action.appName}) — ${action.reason}", action.reason, success)
+                if (success) {
+                    _events.tryEmit(AgentEvent.Speak("Opening ${action.appName}"))
+                }
                 StepOutcome.NEXT_WITH_SETTLE
             }
             is AgentAction.OpenPlayStore -> {
                 val success = service.executeAction { openPlayStore(action.appName) }
-                recordStep(step, modelUsed, "open_play_store(${action.appName}) — ${action.reason}", success)
+                recordStep(step, modelUsed, "open_play_store(${action.appName}) — ${action.reason}", action.reason, success)
                 StepOutcome.NEXT_WITH_SETTLE
             }
             is AgentAction.Click -> {
@@ -387,7 +420,7 @@ class AgentController(
                 val isInstallClick = inPlayStore && clickedLabel.equals("install", ignoreCase = true)
 
                 val success = service.executeAction { clickById(action.id) }
-                recordStep(step, modelUsed, "click(#${action.id}) — ${action.reason}", success)
+                recordStep(step, modelUsed, "click(#${action.id}) — ${action.reason}", action.reason, success)
                 if (success && isInstallClick) {
                     watchPlayStoreInstall()
                 } else {
@@ -396,12 +429,12 @@ class AgentController(
             }
             is AgentAction.Type -> {
                 val success = service.executeAction { typeText(action.id, action.text) }
-                recordStep(step, modelUsed, "type(#${action.id}, \"${action.text}\") — ${action.reason}", success)
+                recordStep(step, modelUsed, "type(#${action.id}, \"${action.text}\") — ${action.reason}", action.reason, success)
                 StepOutcome.NEXT_WITH_SETTLE
             }
             is AgentAction.Scroll -> {
                 val success = service.executeAction { scroll(action.direction) }
-                recordStep(step, modelUsed, "scroll(${action.direction}) — ${action.reason}", success)
+                recordStep(step, modelUsed, "scroll(${action.direction}) — ${action.reason}", action.reason, success)
                 StepOutcome.NEXT_WITH_SETTLE
             }
         }
@@ -447,6 +480,7 @@ class AgentController(
         step: Int,
         modelUsed: String,
         summary: String,
+        shortReason: String,
         success: Boolean
     ) {
         val outcome = if (success) "OK" else "FAILED"
@@ -454,7 +488,10 @@ class AgentController(
         Log.d(TAG, line)
         stepHistory.add("$summary -> $outcome")
         appendLog(line)
-        updateStatus("Step $step/$MAX_STEPS ($modelUsed): $summary")
+        updateStatus(
+            status = "Step $step/$MAX_STEPS ($modelUsed): $summary",
+            short = shortReason.ifBlank { summary }
+        )
     }
 
     private fun isRefusalReply(reply: String): Boolean {
@@ -484,13 +521,15 @@ class AgentController(
                 isRunning = false,
                 awaitingUserReply = false,
                 pendingQuestion = "",
-                statusText = "Error: $message"
+                statusText = "Error: $message",
+                shortStatus = "Error"
             )
         }
+        _events.tryEmit(AgentEvent.Error(message))
     }
 
-    private fun updateStatus(status: String) {
-        _uiState.update { it.copy(statusText = status) }
+    private fun updateStatus(status: String, short: String = status) {
+        _uiState.update { it.copy(statusText = status, shortStatus = short) }
     }
 
     private fun appendLog(entry: String) {
@@ -504,6 +543,8 @@ class AgentController(
     }
 
     companion object {
+        val instance: AgentController by lazy { AgentController() }
+
         private const val TAG = "VoiceAgent"
         private const val MAX_STEPS = 12
         private const val STEP_SETTLE_DELAY_MS = 1200L

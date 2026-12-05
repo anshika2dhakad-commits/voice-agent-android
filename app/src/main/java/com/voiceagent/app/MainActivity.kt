@@ -1,14 +1,20 @@
 package com.voiceagent.app
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -41,19 +47,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voiceagent.app.accessibility.AgentAccessibilityService
 import com.voiceagent.app.brain.AgentController
+import com.voiceagent.app.voice.FloatingOverlayService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Main setup and testing screen for Accessibility permissions and Phase 2 Gemini agent control.
+ * Main setup, permissions, and debug console for the Voice Agent app.
  */
 class MainActivity : ComponentActivity() {
 
@@ -65,14 +73,10 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    VoiceAgentScreen(agentController = sharedAgentController)
+                    VoiceAgentScreen(agentController = AgentController.instance)
                 }
             }
         }
-    }
-
-    companion object {
-        private val sharedAgentController = AgentController()
     }
 }
 
@@ -86,7 +90,11 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
-    var isServiceEnabled by remember { mutableStateOf(isAccessibilityServiceEnabled(context)) }
+    var isAccessibilityEnabled by remember { mutableStateOf(isAccessibilityServiceEnabled(context)) }
+    var hasMicPermission by remember { mutableStateOf(hasRecordAudioPermission(context)) }
+    var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var hasNotificationPermission by remember { mutableStateOf(hasPostNotificationsPermission(context)) }
+
     var apiKey by remember { mutableStateOf(prefs.getString(KEY_API_KEY, "").orEmpty()) }
     var showApiKey by remember { mutableStateOf(false) }
     var commandText by remember { mutableStateOf("") }
@@ -96,11 +104,31 @@ private fun VoiceAgentScreen(agentController: AgentController) {
     var parseStatus by remember { mutableStateOf("") }
 
     val agentState by agentController.uiState.collectAsStateWithLifecycle()
+    val isOverlayRunning by FloatingOverlayService.isRunning.collectAsStateWithLifecycle()
+
+    val micLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasMicPermission = granted
+    }
+
+    val notificationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasNotificationPermission = granted
+    }
+
+    fun refreshPermissions() {
+        isAccessibilityEnabled = isAccessibilityServiceEnabled(context)
+        hasMicPermission = hasRecordAudioPermission(context)
+        hasOverlayPermission = Settings.canDrawOverlays(context)
+        hasNotificationPermission = hasPostNotificationsPermission(context)
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                isServiceEnabled = isAccessibilityServiceEnabled(context)
+                refreshPermissions()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -108,6 +136,11 @@ private fun VoiceAgentScreen(agentController: AgentController) {
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
+
+    val allPermissionsGranted = isAccessibilityEnabled &&
+        hasMicPermission &&
+        hasOverlayPermission &&
+        hasNotificationPermission
 
     Column(
         modifier = Modifier
@@ -117,18 +150,64 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = "Voice Agent (Phase 2)",
+            text = "Voice Agent (Phase 3)",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.SemiBold
         )
 
-        AccessibilityStatusBadge(enabled = isServiceEnabled)
+        PermissionRow(
+            title = "Accessibility Service",
+            granted = isAccessibilityEnabled,
+            actionLabel = "Enable",
+            onAction = { openAccessibilitySettings(context) }
+        )
 
-        OutlinedButton(
-            onClick = { openAccessibilitySettings(context) },
+        PermissionRow(
+            title = "Microphone",
+            granted = hasMicPermission,
+            actionLabel = "Allow",
+            onAction = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+        )
+
+        PermissionRow(
+            title = "Display Over Other Apps",
+            granted = hasOverlayPermission,
+            actionLabel = "Allow",
+            onAction = { openOverlaySettings(context) }
+        )
+
+        PermissionRow(
+            title = "Notifications",
+            granted = hasNotificationPermission,
+            actionLabel = "Allow",
+            onAction = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+        )
+
+        Button(
+            onClick = {
+                if (isOverlayRunning) {
+                    agentController.stop()
+                    FloatingOverlayService.stop(context)
+                } else {
+                    FloatingOverlayService.start(context)
+                }
+            },
+            enabled = allPermissionsGranted || isOverlayRunning,
+            colors = if (isOverlayRunning) {
+                ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                )
+            } else {
+                ButtonDefaults.buttonColors()
+            },
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text(text = "Open Accessibility Settings")
+            Text(text = if (isOverlayRunning) "Stop Assistant" else "Start Assistant")
         }
 
         HorizontalDivider()
@@ -158,7 +237,7 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         OutlinedTextField(
             value = commandText,
             onValueChange = { commandText = it },
-            label = { Text("Test Command") },
+            label = { Text("Debug Text Command") },
             placeholder = { Text("Open Keep Notes and write Buy milk") },
             minLines = 2,
             maxLines = 4,
@@ -308,13 +387,18 @@ private fun VoiceAgentScreen(agentController: AgentController) {
 }
 
 @Composable
-private fun AccessibilityStatusBadge(enabled: Boolean) {
-    val containerColor = if (enabled) {
+private fun PermissionRow(
+    title: String,
+    granted: Boolean,
+    actionLabel: String,
+    onAction: () -> Unit
+) {
+    val containerColor = if (granted) {
         MaterialTheme.colorScheme.primaryContainer
     } else {
         MaterialTheme.colorScheme.errorContainer
     }
-    val contentColor = if (enabled) {
+    val contentColor = if (granted) {
         MaterialTheme.colorScheme.onPrimaryContainer
     } else {
         MaterialTheme.colorScheme.onErrorContainer
@@ -327,22 +411,46 @@ private fun AccessibilityStatusBadge(enabled: Boolean) {
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = "Accessibility Service",
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium
-            )
-            Text(
-                text = if (enabled) "Enabled" else "Disabled",
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.Bold
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = if (granted) "Granted" else "Missing",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            if (!granted) {
+                OutlinedButton(onClick = onAction) {
+                    Text(text = actionLabel)
+                }
+            }
         }
     }
+}
+
+private fun hasRecordAudioPermission(context: Context): Boolean {
+    return ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.RECORD_AUDIO
+    ) == PackageManager.PERMISSION_GRANTED
+}
+
+private fun hasPostNotificationsPermission(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        return true
+    }
+    return ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.POST_NOTIFICATIONS
+    ) == PackageManager.PERMISSION_GRANTED
 }
 
 private fun openAccessibilitySettings(context: Context) {
@@ -353,6 +461,20 @@ private fun openAccessibilitySettings(context: Context) {
         context.startActivity(intent)
     } catch (e: Exception) {
         Log.e(TAG, "Failed to open Accessibility Settings", e)
+    }
+}
+
+private fun openOverlaySettings(context: Context) {
+    try {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${context.packageName}")
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to open Overlay Settings", e)
     }
 }
 
