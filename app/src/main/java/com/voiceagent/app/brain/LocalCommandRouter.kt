@@ -1,18 +1,31 @@
 package com.voiceagent.app.brain
 
+import android.Manifest
+import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.provider.AlarmClock
+import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
+import android.view.KeyEvent
+import androidx.core.content.ContextCompat
 import com.voiceagent.app.accessibility.AgentAccessibilityService
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * Outcome of attempting to handle a user command locally before calling Gemini.
@@ -27,7 +40,7 @@ sealed class RouteResult {
 }
 
 /**
- * Zero-API-cost local router for single-step system intents (Layer 1),
+ * Zero-API-cost local router for single-step system intents, Power Pack shortcuts (Layer 1),
  * direct on-screen actions (Layer 2), and multi-step app-open pre-execution.
  */
 class LocalCommandRouter {
@@ -61,18 +74,22 @@ class LocalCommandRouter {
         lower: String,
         service: AgentAccessibilityService
     ): RouteResult? {
-        handleNavigation(lower, service)?.let { return it }
+        handleNavigationAndScreen(lower, service)?.let { return it }
         handleSettings(lower, service)?.let { return it }
+        handleOfflineInfo(lower, service)?.let { return it }
+        handleMediaControls(lower, service)?.let { return it }
+        handleDeepLinks(original, lower, service)?.let { return it }
         handleFlashlight(lower, service)?.let { return it }
         handleVolume(lower, service)?.let { return it }
         handleAlarm(lower, service)?.let { return it }
         handleTimer(lower, service)?.let { return it }
         handleDial(lower, service)?.let { return it }
+        handleCallContact(original, service)?.let { return it }
         handleSingleOpenApp(original, service)?.let { return it }
         return null
     }
 
-    private fun handleNavigation(
+    private fun handleNavigationAndScreen(
         lower: String,
         service: AgentAccessibilityService
     ): RouteResult? {
@@ -85,6 +102,12 @@ class LocalCommandRouter {
                 if (service.executeAction { openRecents() }) RouteResult.Handled("Opened recent apps.") else RouteResult.NotHandled
             "notifications", "open notifications", "show notifications" ->
                 if (service.executeAction { openNotifications() }) RouteResult.Handled("Opened notifications.") else RouteResult.NotHandled
+            "quick settings", "open quick settings", "show quick settings" ->
+                if (service.executeAction { openQuickSettings() }) RouteResult.Handled("Opened quick settings.") else RouteResult.NotHandled
+            "take screenshot", "take a screenshot", "screenshot" ->
+                if (service.executeAction { takeScreenshot() }) RouteResult.Handled("Took screenshot.") else RouteResult.NotHandled
+            "lock screen", "lock the screen", "lock phone", "lock the phone" ->
+                if (service.executeAction { lockScreen() }) RouteResult.Handled("Locked screen.") else RouteResult.NotHandled
             else -> null
         }
     }
@@ -103,16 +126,152 @@ class LocalCommandRouter {
             else -> return null
         }
 
-        return try {
-            val intent = Intent(action).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return launchIntent(context, Intent(action), message, "open settings for '$lower'")
+    }
+
+    private fun handleOfflineInfo(
+        lower: String,
+        context: Context
+    ): RouteResult? {
+        when (lower) {
+            "what time is it", "current time", "what is the time", "tell me the time" -> {
+                val formatted = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
+                return RouteResult.Handled("It is $formatted.")
             }
-            context.startActivity(intent)
-            RouteResult.Handled(message)
+            "what is the date", "today's date", "todays date", "what date is it", "what's the date" -> {
+                val formatted = SimpleDateFormat("EEEE, d MMMM", Locale.getDefault()).format(Date())
+                return RouteResult.Handled("Today is $formatted.")
+            }
+            "battery level", "battery percentage", "what is the battery level",
+            "what's the battery percentage", "what is my battery level", "check battery" -> {
+                return readBatteryLevel(context)
+            }
+        }
+
+        return evaluateArithmetic(lower)
+    }
+
+    private fun readBatteryLevel(context: Context): RouteResult {
+        return try {
+            val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+                ?: return RouteResult.NotHandled
+            val capacity = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            if (capacity in 0..100) {
+                RouteResult.Handled("Battery is at $capacity percent.")
+            } else {
+                RouteResult.NotHandled
+            }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to open settings for '$lower'", e)
+            Log.e(TAG, "Failed to read battery level", e)
             RouteResult.NotHandled
         }
+    }
+
+    private fun evaluateArithmetic(lower: String): RouteResult? {
+        val match = ARITHMETIC_REGEX.matchEntire(lower) ?: return null
+        val left = match.groupValues[1].toDoubleOrNull() ?: return null
+        val op = match.groupValues[2].trim()
+        val right = match.groupValues[3].toDoubleOrNull() ?: return null
+
+        val answer = when {
+            op == "+" || op == "plus" || op == "add" -> left + right
+            op == "-" || op == "minus" || op == "subtract" -> left - right
+            op == "*" || op == "x" || op == "times" || op == "multiplied by" -> left * right
+            op == "/" || op == "over" || op == "divided by" || op == "divide by" -> {
+                if (right == 0.0) {
+                    return RouteResult.Handled("Cannot divide by zero.")
+                }
+                left / right
+            }
+            else -> return null
+        }
+
+        if (answer.isNaN() || answer.isInfinite()) {
+            return RouteResult.NotHandled
+        }
+
+        val formatted = formatNumber(answer)
+        return RouteResult.Handled("The answer is $formatted.")
+    }
+
+    private fun formatNumber(value: Double): String {
+        val rounded = BigDecimal.valueOf(value)
+            .setScale(6, RoundingMode.HALF_UP)
+            .stripTrailingZeros()
+        return rounded.toPlainString()
+    }
+
+    private fun handleMediaControls(
+        lower: String,
+        context: Context
+    ): RouteResult? {
+        val (keyCode, message) = when (lower) {
+            "pause music", "play music", "resume music",
+            "pause song", "play song", "resume song",
+            "pause audio", "resume audio" ->
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE to "Toggled music playback."
+            "next song", "next track", "skip song", "skip track" ->
+                KeyEvent.KEYCODE_MEDIA_NEXT to "Skipped to next track."
+            "previous song", "previous track", "last song" ->
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS to "Went to previous track."
+            else -> return null
+        }
+
+        return try {
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                ?: return RouteResult.NotHandled
+            audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+            audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+            RouteResult.Handled(message)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to dispatch media key $keyCode", e)
+            RouteResult.NotHandled
+        }
+    }
+
+    private fun handleDeepLinks(
+        original: String,
+        lower: String,
+        context: Context
+    ): RouteResult? {
+        if (lower == "open camera" || lower == "take a photo" || lower == "take photo") {
+            val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+            return launchIntent(context, intent, "Opened camera.", "open camera")
+        }
+
+        val googleMatch = GOOGLE_SEARCH_REGEX.matchEntire(original.trim())
+        if (googleMatch != null) {
+            val query = googleMatch.groupValues[1].trim()
+            if (query.isNotEmpty()) {
+                val intent = Intent(Intent.ACTION_WEB_SEARCH).apply {
+                    putExtra(SearchManager.QUERY, query)
+                }
+                return launchIntent(context, intent, "Searching Google for $query.", "Google search")
+            }
+        }
+
+        val ytMatch = YOUTUBE_SEARCH_REGEX.matchEntire(original.trim())
+            ?: YOUTUBE_PLAY_REGEX.matchEntire(original.trim())
+        if (ytMatch != null) {
+            val query = ytMatch.groupValues[1].trim()
+            if (query.isNotEmpty()) {
+                val uri = Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(query)}")
+                val intent = Intent(Intent.ACTION_VIEW, uri)
+                return launchIntent(context, intent, "Searching YouTube for $query.", "YouTube search")
+            }
+        }
+
+        val navMatch = NAVIGATION_REGEX.matchEntire(original.trim())
+        if (navMatch != null) {
+            val place = navMatch.groupValues[1].trim()
+            if (place.isNotEmpty()) {
+                val uri = Uri.parse("google.navigation:q=${Uri.encode(place)}")
+                val intent = Intent(Intent.ACTION_VIEW, uri)
+                return launchIntent(context, intent, "Navigating to $place.", "Maps navigation")
+            }
+        }
+
+        return null
     }
 
     private fun handleFlashlight(
@@ -221,21 +380,14 @@ class LocalCommandRouter {
             }
         }
 
-        return try {
-            val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-                putExtra(AlarmClock.EXTRA_HOUR, hour)
-                putExtra(AlarmClock.EXTRA_MINUTES, minutes)
-                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-            val paddedMin = minutes.toString().padStart(2, '0')
-            val suffix = if (meridiem.isNotEmpty()) " ${meridiem.uppercase()}" else ""
-            RouteResult.Handled("Set alarm for $rawHour:$paddedMin$suffix.")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to set alarm for '$lower'", e)
-            RouteResult.NotHandled
+        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+            putExtra(AlarmClock.EXTRA_HOUR, hour)
+            putExtra(AlarmClock.EXTRA_MINUTES, minutes)
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
         }
+        val paddedMin = minutes.toString().padStart(2, '0')
+        val suffix = if (meridiem.isNotEmpty()) " ${meridiem.uppercase()}" else ""
+        return launchIntent(context, intent, "Set alarm for $rawHour:$paddedMin$suffix.", "set alarm")
     }
 
     private fun handleTimer(
@@ -255,18 +407,11 @@ class LocalCommandRouter {
             else -> amount
         }
 
-        return try {
-            val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
-                putExtra(AlarmClock.EXTRA_LENGTH, lengthSeconds)
-                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-            RouteResult.Handled("Started timer for $amount $unit.")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to set timer for '$lower'", e)
-            RouteResult.NotHandled
+        val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+            putExtra(AlarmClock.EXTRA_LENGTH, lengthSeconds)
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
         }
+        return launchIntent(context, intent, "Started timer for $amount $unit.", "set timer")
     }
 
     private fun handleDial(
@@ -278,21 +423,103 @@ class LocalCommandRouter {
         val sanitized = rawNumber.filterIndexed { index, ch ->
             ch.isDigit() || (index == 0 && ch == '+')
         }
-        val digitCount = sanitized.count { it.isDigit() }
-        if (digitCount < 3) {
+        if (sanitized.count { it.isDigit() } < 3) {
             return null
         }
 
-        return try {
-            val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$sanitized")).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-            RouteResult.Handled("Opened dialer for $sanitized.")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to open dialer for '$sanitized'", e)
-            RouteResult.NotHandled
+        val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$sanitized"))
+        return launchIntent(context, intent, "Opened dialer for $sanitized.", "dial number")
+    }
+
+    private fun handleCallContact(
+        original: String,
+        context: Context
+    ): RouteResult? {
+        val match = CALL_NAME_REGEX.matchEntire(original.trim()) ?: return null
+        val nameQuery = match.groupValues[1].trim()
+        if (nameQuery.isEmpty()) {
+            return null
         }
+
+        val hasContactsPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasContactsPermission) {
+            Log.d(TAG, "READ_CONTACTS missing; falling back to Gemini for '$original'")
+            return RouteResult.NotHandled
+        }
+
+        val contact = lookupUniqueContact(context, nameQuery) ?: return RouteResult.NotHandled
+        val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(contact.number)}"))
+        return launchIntent(context, intent, "Dialing ${contact.displayName}.", "dial contact")
+    }
+
+    private data class ContactMatch(
+        val contactId: Long,
+        val displayName: String,
+        val number: String
+    )
+
+    private fun lookupUniqueContact(context: Context, nameQuery: String): ContactMatch? {
+        val exactMatches = mutableListOf<ContactMatch>()
+        val partialMatches = mutableListOf<ContactMatch>()
+
+        val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+            ContactsContract.CommonDataKinds.Phone.NUMBER
+        )
+        val selection = "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?"
+        val selectionArgs = arrayOf("%$nameQuery%")
+
+        try {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                null
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
+                val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                if (idIdx < 0 || nameIdx < 0 || numIdx < 0) return null
+
+                while (cursor.moveToNext()) {
+                    val contactId = cursor.getLong(idIdx)
+                    val displayName = cursor.getString(nameIdx)?.trim().orEmpty()
+                    val number = cursor.getString(numIdx)?.trim().orEmpty()
+                    if (displayName.isEmpty() || number.isEmpty()) continue
+
+                    val entry = ContactMatch(contactId, displayName, number)
+                    if (displayName.equals(nameQuery, ignoreCase = true)) {
+                        exactMatches.add(entry)
+                    } else if (displayName.contains(nameQuery, ignoreCase = true)) {
+                        partialMatches.add(entry)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Contact lookup failed for '$nameQuery'", e)
+            return null
+        }
+
+        val exactContactIds = exactMatches.map { it.contactId }.distinct()
+        if (exactContactIds.size == 1) {
+            return exactMatches.firstOrNull()
+        }
+        if (exactContactIds.size > 1) {
+            Log.d(TAG, "Multiple exact contacts matched '$nameQuery'; falling back to Gemini")
+            return null
+        }
+
+        val partialContactIds = partialMatches.map { it.contactId }.distinct()
+        if (partialContactIds.size == 1) {
+            return partialMatches.firstOrNull()
+        }
+
+        return null
     }
 
     private fun handleSingleOpenApp(
@@ -317,6 +544,14 @@ class LocalCommandRouter {
         lower: String,
         service: AgentAccessibilityService
     ): RouteResult? {
+        if (lower == "clear text" || lower == "delete text" || lower == "clear input") {
+            return if (service.executeAction { clearFocusedOrFirstInputText() }) {
+                RouteResult.Handled("Cleared text.")
+            } else {
+                RouteResult.NotHandled
+            }
+        }
+
         if (lower == "scroll down" || lower == "scroll up") {
             val direction = if (lower.endsWith("up")) "up" else "down"
             val ok = service.executeAction { scroll(direction) }
@@ -378,6 +613,22 @@ class LocalCommandRouter {
             completedAction = "Opened ${prefixMatch.appName} locally",
             remainingGoal = prefixMatch.remainingCommand
         )
+    }
+
+    private fun launchIntent(
+        context: Context,
+        intent: Intent,
+        successMessage: String,
+        actionLabel: String
+    ): RouteResult {
+        return try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            RouteResult.Handled(successMessage)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to $actionLabel", e)
+            RouteResult.NotHandled
+        }
     }
 
     private fun findMatchingNodeId(screenJson: String, label: String): Int? {
@@ -450,6 +701,14 @@ class LocalCommandRouter {
         private val ON_WORD_REGEX = Regex("\\bon\\b")
         private val OFF_WORD_REGEX = Regex("\\boff\\b")
 
+        private val ARITHMETIC_REGEX = Regex(
+            "^(?:(?:what\\s+is|what's|calculate|compute)\\s+)?(-?\\d+(?:\\.\\d+)?)\\s*(?:\\s+|(?=[+\\-*/]))(plus|\\+|add|minus|-|subtract|times|multiplied\\s+by|\\*|x|divided\\s+by|divide\\s+by|over|/)(?:\\s+|(?<=[+\\-*/]))(-?\\d+(?:\\.\\d+)?)$"
+        )
+        private val GOOGLE_SEARCH_REGEX = Regex("^(?:search\\s+google\\s+for|google)\\s+(.+)$", RegexOption.IGNORE_CASE)
+        private val YOUTUBE_SEARCH_REGEX = Regex("^search\\s+youtube\\s+for\\s+(.+)$", RegexOption.IGNORE_CASE)
+        private val YOUTUBE_PLAY_REGEX = Regex("^play\\s+(.+?)\\s+on\\s+youtube$", RegexOption.IGNORE_CASE)
+        private val NAVIGATION_REGEX = Regex("^(?:navigate|directions)\\s+to\\s+(.+)$", RegexOption.IGNORE_CASE)
+
         private val ALARM_REGEX = Regex(
             "^(?:set\\s+(?:an\\s+)?alarm(?:\\s+for)?|alarm(?:\\s+for)?)\\s+(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm|a\\.m\\.|p\\.m\\.)?$"
         )
@@ -457,6 +716,7 @@ class LocalCommandRouter {
             "^(?:set\\s+(?:a\\s+)?timer(?:\\s+for)?|timer(?:\\s+for)?)\\s+(\\d+)\\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)$"
         )
         private val DIAL_REGEX = Regex("^(?:call|dial)\\s+([+\\d][\\d\\s\\-()]{2,})$")
+        private val CALL_NAME_REGEX = Regex("^(?:call|dial)\\s+(.+)$", RegexOption.IGNORE_CASE)
         private val OPEN_APP_REGEX = Regex("^(?:open|launch)\\s+(.+)$", RegexOption.IGNORE_CASE)
         private val TAP_REGEX = Regex("^(?:tap|click|press)\\s+(.+)$", RegexOption.IGNORE_CASE)
         private val TYPE_REGEX = Regex("^(?:type|write)\\s+(.+)$", RegexOption.IGNORE_CASE)

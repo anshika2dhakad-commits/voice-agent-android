@@ -1,5 +1,6 @@
 package com.voiceagent.app.voice
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -109,6 +111,14 @@ class FloatingOverlayService : Service() {
             ensureNotificationChannel()
             val notification = buildNotification()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val hasMic = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!hasMic) {
+                    Log.e(TAG, "RECORD_AUDIO permission missing for microphone foreground service")
+                    return false
+                }
                 startForeground(
                     NOTIFICATION_ID,
                     notification,
@@ -160,13 +170,15 @@ class FloatingOverlayService : Service() {
 
     private fun setupOverlayWindow() {
         if (!Settings.canDrawOverlays(this)) {
-            Log.e(TAG, "Overlay permission not granted")
+            Log.e(TAG, "Overlay permission not granted; stopping overlay service")
+            stopSelf()
             return
         }
 
         val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         if (wm == null) {
-            Log.e(TAG, "WindowManager unavailable")
+            Log.e(TAG, "WindowManager unavailable; stopping overlay service")
+            stopSelf()
             return
         }
         windowManager = wm
@@ -260,6 +272,7 @@ class FloatingOverlayService : Service() {
             wm.addView(root, params)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to add floating overlay view", e)
+            stopSelf()
         }
     }
 
@@ -364,6 +377,9 @@ class FloatingOverlayService : Service() {
             }
             OverlayVisualState.LISTENING -> {
                 voiceManager?.stopListening()
+                if (agentController.uiState.value.awaitingUserReply) {
+                    agentController.stop()
+                }
                 updateVisualState(OverlayVisualState.IDLE, pillText = null)
             }
             OverlayVisualState.IDLE -> {

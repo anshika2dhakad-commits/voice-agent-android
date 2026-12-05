@@ -91,9 +91,10 @@ private fun VoiceAgentScreen(agentController: AgentController) {
     }
 
     var isAccessibilityEnabled by remember { mutableStateOf(isAccessibilityServiceEnabled(context)) }
-    var hasMicPermission by remember { mutableStateOf(hasRecordAudioPermission(context)) }
+    var hasMicPermission by remember { mutableStateOf(hasPermission(context, Manifest.permission.RECORD_AUDIO)) }
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var hasNotificationPermission by remember { mutableStateOf(hasPostNotificationsPermission(context)) }
+    var hasContactsPermission by remember { mutableStateOf(hasPermission(context, Manifest.permission.READ_CONTACTS)) }
 
     var apiKey by remember { mutableStateOf(prefs.getString(KEY_API_KEY, "").orEmpty()) }
     var showApiKey by remember { mutableStateOf(false) }
@@ -118,11 +119,18 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         hasNotificationPermission = granted
     }
 
+    val contactsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasContactsPermission = granted
+    }
+
     fun refreshPermissions() {
         isAccessibilityEnabled = isAccessibilityServiceEnabled(context)
-        hasMicPermission = hasRecordAudioPermission(context)
+        hasMicPermission = hasPermission(context, Manifest.permission.RECORD_AUDIO)
         hasOverlayPermission = Settings.canDrawOverlays(context)
         hasNotificationPermission = hasPostNotificationsPermission(context)
+        hasContactsPermission = hasPermission(context, Manifest.permission.READ_CONTACTS)
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -185,6 +193,13 @@ private fun VoiceAgentScreen(agentController: AgentController) {
                     notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             }
+        )
+
+        PermissionRow(
+            title = "Contacts (Optional)",
+            granted = hasContactsPermission,
+            actionLabel = "Allow",
+            onAction = { contactsLauncher.launch(Manifest.permission.READ_CONTACTS) }
         )
 
         Button(
@@ -436,21 +451,15 @@ private fun PermissionRow(
     }
 }
 
-private fun hasRecordAudioPermission(context: Context): Boolean {
-    return ContextCompat.checkSelfPermission(
-        context,
-        Manifest.permission.RECORD_AUDIO
-    ) == PackageManager.PERMISSION_GRANTED
+private fun hasPermission(context: Context, permission: String): Boolean {
+    return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
 }
 
 private fun hasPostNotificationsPermission(context: Context): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
         return true
     }
-    return ContextCompat.checkSelfPermission(
-        context,
-        Manifest.permission.POST_NOTIFICATIONS
-    ) == PackageManager.PERMISSION_GRANTED
+    return hasPermission(context, Manifest.permission.POST_NOTIFICATIONS)
 }
 
 private fun openAccessibilitySettings(context: Context) {

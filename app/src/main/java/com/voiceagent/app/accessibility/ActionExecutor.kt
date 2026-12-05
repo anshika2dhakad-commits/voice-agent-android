@@ -4,9 +4,11 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
+import com.voiceagent.app.safety.SafetyGuard
 
 /**
  * Result of matching the longest installed app name at the beginning of a spoken command.
@@ -275,6 +277,59 @@ class ActionExecutor(
     fun openNotifications(): Boolean =
         performGlobal(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS, "notifications")
 
+    /**
+     * Expands the system Quick Settings panel.
+     */
+    fun openQuickSettings(): Boolean =
+        performGlobal(AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS, "quick_settings")
+
+    /**
+     * Captures a system screenshot on Android 9+ (API 28+).
+     */
+    fun takeScreenshot(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            Log.w(TAG, "takeScreenshot requires Android 9 (API 28)+")
+            return false
+        }
+        return performGlobal(AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT, "take_screenshot")
+    }
+
+    /**
+     * Locks the device screen on Android 9+ (API 28+).
+     */
+    fun lockScreen(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            Log.w(TAG, "lockScreen requires Android 9 (API 28)+")
+            return false
+        }
+        return performGlobal(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN, "lock_screen")
+    }
+
+    /**
+     * Clears text in the currently focused editable field or the first visible input field.
+     */
+    fun clearFocusedOrFirstInputText(): Boolean {
+        val root = service.rootInActiveWindow ?: return false
+        if (SafetyGuard.isBlockedPackage(root.packageName?.toString())) {
+            Log.w(TAG, "clearFocusedOrFirstInputText blocked on sensitive package: ${root.packageName}")
+            return false
+        }
+
+        return try {
+            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                ?.takeIf { it.isVisibleToUser && it.isEditable }
+            val target = focused ?: findEditableTarget(root) ?: return false
+            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+            }
+            target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to clear input text", e)
+            false
+        }
+    }
+
     private fun performGlobal(action: Int, label: String): Boolean {
         return try {
             service.performGlobalAction(action)
@@ -343,13 +398,16 @@ class ActionExecutor(
         return null
     }
 
-    private fun findEditableTarget(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        if (node.isEditable) {
+    private fun findEditableTarget(node: AccessibilityNodeInfo, depth: Int = 0): AccessibilityNodeInfo? {
+        if (depth > MAX_SCROLL_SEARCH_DEPTH) {
+            return null
+        }
+        if (node.isVisibleToUser && node.isEditable) {
             return node
         }
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            val match = findEditableTarget(child)
+            val match = findEditableTarget(child, depth + 1)
             if (match != null) {
                 return match
             }
