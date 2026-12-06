@@ -30,6 +30,9 @@ class ActionExecutor(
     private val treeParser: UiTreeParser
 ) {
 
+    var lastClickFailureDetail: String = ""
+        private set
+
     /**
      * Fuzzy-matches an installed launchable app by [appName] and starts its launcher activity.
      */
@@ -275,28 +278,139 @@ class ActionExecutor(
     }
 
     /**
-     * Clicks the node mapped to [id] via ACTION_CLICK, falling back to a physical coordinate tap
-     * if no clickable ancestor handles the action or ACTION_CLICK returns false.
+     * Clicks the node mapped to [id] after grounding against [expectedLabel].
+     * If node [id] does not match [expectedLabel], scans the fresh UI tree for the exact-word
+     * match and auto-corrects before tapping (or fails safely with [lastClickFailureDetail]).
      */
-    fun clickById(id: Int): Boolean {
+    fun clickById(id: Int, expectedLabel: String? = null): Boolean {
+        lastClickFailureDetail = ""
+        val cleanExpected = expectedLabel?.trim().orEmpty()
         val node = treeParser.getNode(id)
+
         if (node == null) {
+            if (cleanExpected.isNotEmpty()) {
+                val freshMatch = findFreshMatchForLabel(cleanExpected)
+                if (freshMatch != null) {
+                    Log.i(
+                        TAG,
+                        "Click auto-corrected: requested #$id but tapped verified match for '$cleanExpected'"
+                    )
+                    return performClickOrCoordinateTap(freshMatch, id)
+                }
+                lastClickFailureDetail =
+                    "Target '$cleanExpected' not found on current screen (node #$id was '<unavailable>'). Use Search or scroll."
+                Log.w(TAG, lastClickFailureDetail)
+                return false
+            }
             Log.w(TAG, "clickById: node $id not found in current tree")
             return false
         }
 
         return try {
-            val target = findClickableTarget(node) ?: findClickableDescendant(node, depth = 0)
-            if (target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                true
-            } else {
-                Log.w(TAG, "clickById: ACTION_CLICK failed/unavailable for node $id; trying coordinate tap")
-                performCoordinateTapFallback(node, id)
+            if (cleanExpected.isNotEmpty() && !nodeMatchesExpectedLabel(node, cleanExpected)) {
+                val actualText = describeNodeActualText(node)
+                val freshMatch = findFreshMatchForLabel(cleanExpected)
+                if (freshMatch != null) {
+                    Log.i(
+                        TAG,
+                        "Click auto-corrected: requested #$id but tapped verified match for '$cleanExpected'"
+                    )
+                    return performClickOrCoordinateTap(freshMatch, id)
+                }
+                lastClickFailureDetail =
+                    "Target '$cleanExpected' not found on current screen (node #$id was '$actualText'). Use Search or scroll."
+                Log.w(TAG, lastClickFailureDetail)
+                return false
             }
+
+            performClickOrCoordinateTap(node, id)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to click node $id", e)
             false
         }
+    }
+
+    private fun performClickOrCoordinateTap(node: AccessibilityNodeInfo, id: Int): Boolean {
+        val target = findClickableTarget(node) ?: findClickableDescendant(node, depth = 0)
+        if (target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            return true
+        }
+        Log.w(TAG, "clickById: ACTION_CLICK failed/unavailable for node $id; trying coordinate tap")
+        return performCoordinateTapFallback(node, id)
+    }
+
+    private fun nodeMatchesExpectedLabel(node: AccessibilityNodeInfo, expected: String): Boolean {
+        val candidates = mutableListOf<String>()
+        collectDirectAndChildTexts(node, depth = 0, maxDepth = 2, out = candidates)
+        val parent = node.parent
+        if (parent != null) {
+            parent.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
+            parent.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                candidates.add(it)
+            }
+        }
+        return candidates.any { candidate -> matchesWholePhrase(candidate, expected) }
+    }
+
+    private fun describeNodeActualText(node: AccessibilityNodeInfo): String {
+        val texts = mutableListOf<String>()
+        collectDirectAndChildTexts(node, depth = 0, maxDepth = 2, out = texts)
+        return texts.firstOrNull { it.isNotBlank() }?.take(60) ?: "<empty>"
+    }
+
+    private fun collectDirectAndChildTexts(
+        node: AccessibilityNodeInfo,
+        depth: Int,
+        maxDepth: Int,
+        out: MutableList<String>
+    ) {
+        node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
+        node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
+        if (depth >= maxDepth) return
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            collectDirectAndChildTexts(child, depth + 1, maxDepth, out)
+        }
+    }
+
+    private fun findFreshMatchForLabel(expected: String): AccessibilityNodeInfo? {
+        val root = service.getActiveRootSafe() ?: return null
+        var wordMatch: AccessibilityNodeInfo? = null
+
+        fun search(node: AccessibilityNodeInfo?, depth: Int): AccessibilityNodeInfo? {
+            if (node == null || depth > MAX_SCROLL_SEARCH_DEPTH) return null
+            if (node.isVisibleToUser) {
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                if (text.equals(expected, ignoreCase = true) || desc.equals(expected, ignoreCase = true)) {
+                    return node
+                }
+                if (wordMatch == null &&
+                    (matchesWholePhrase(text, expected) || matchesWholePhrase(desc, expected))
+                ) {
+                    wordMatch = node
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val exact = search(node.getChild(i), depth + 1)
+                if (exact != null) return exact
+            }
+            return null
+        }
+
+        return search(root, depth = 0) ?: wordMatch
+    }
+
+    private fun matchesWholePhrase(candidate: String, expected: String): Boolean {
+        val cleanCandidate = candidate.trim()
+        val cleanExpected = expected.trim()
+        if (cleanCandidate.isEmpty() || cleanExpected.isEmpty()) return false
+        if (cleanCandidate.equals(cleanExpected, ignoreCase = true)) return true
+        val regex = Regex(
+            "(?<![A-Za-z0-9])${Regex.escape(cleanExpected)}(?![A-Za-z0-9])",
+            RegexOption.IGNORE_CASE
+        )
+        return regex.containsMatchIn(cleanCandidate)
     }
 
     private fun performCoordinateTapFallback(node: AccessibilityNodeInfo, id: Int): Boolean {

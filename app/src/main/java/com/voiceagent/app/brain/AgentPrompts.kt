@@ -9,7 +9,7 @@ import org.json.JSONObject
 sealed class AgentAction {
     data class OpenApp(val appName: String, val reason: String) : AgentAction()
     data class OpenPlayStore(val appName: String, val reason: String) : AgentAction()
-    data class Click(val id: Int, val reason: String) : AgentAction()
+    data class Click(val id: Int, val label: String = "", val reason: String) : AgentAction()
     data class Type(val id: Int, val text: String, val reason: String) : AgentAction()
     data class Scroll(val direction: String, val reason: String) : AgentAction()
     data class GoBack(val reason: String) : AgentAction()
@@ -41,7 +41,7 @@ object AgentPrompts {
         Each action object in "actions" must match ONE of:
         - {"action": "open_app", "app_name": "Khatabook", "reason": "Opening app"}
         - {"action": "open_play_store", "app_name": "Khatabook", "reason": "Opening Play Store"}
-        - {"action": "click", "id": 4, "reason": "Selecting Rahul"}
+        - {"action": "click", "id": 4, "label": "Rahul", "reason": "Selecting Rahul"}
         - {"action": "type", "id": 7, "text": "500", "reason": "Entering amount"}
         - {"action": "scroll", "direction": "down", "reason": "Looking for item"}
         - {"action": "go_back", "reason": "Navigating back one screen"}
@@ -63,6 +63,9 @@ object AgentPrompts {
         - NEVER ask the user to tap a button (e.g., "Please tap WhatsApp") and NEVER ask for confirmation before Send/Save/Delete—the app's SafetyGuard handles confirmation automatically.
         - Do NOT ask unnecessary or repetitive questions. Only use `ask_user` when genuinely required (confirming Play Store install or choosing a login email).
         - Never try `type` on a `btn` or `txt` node—only `type` on `in` nodes. If a Search bar is shown as `btn`, `click` it first so the editable `in` field opens.
+        - Always include `"label"` (the exact visible text or content-description) on every `click` action, e.g. `{"action":"click","id":12,"label":"Anshu"}`.
+        - When selecting a contact or item (e.g., "Anshu"), match the EXACT name. NEVER click a similar name (like "Anshika"). If the exact name is not visible on screen, tap Search and type it.
+        - When asked to read or summarize something on screen, put the ACTUAL content in the "done" message—never say "Read the items currently visible."
         - Never repeat a `click(#id)`, `type(#id)`, or `scroll` that FAILED in Step History—choose a different node, scroll, or use Search instead.
         - For "done", briefly state what was actually accomplished for the user's goal.
         - Check Recent Notes & User Memory FIRST before opening Clock, Calendar, or other apps—if the user asks about a saved schedule, reminder, or personal fact found there, answer immediately with `done`.
@@ -165,8 +168,10 @@ object AgentPrompts {
                     Log.e(TAG, "parseSingleActionObject: click missing valid id: $json")
                     null
                 } else {
+                    val label = json.optString("label").trim()
                     AgentAction.Click(
                         id = id,
+                        label = label,
                         reason = json.optString("reason", "Clicking element $id")
                     )
                 }

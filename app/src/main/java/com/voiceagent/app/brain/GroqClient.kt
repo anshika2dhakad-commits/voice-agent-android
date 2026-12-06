@@ -324,9 +324,12 @@ class GroqClient {
             .writeTimeout(10, TimeUnit.SECONDS)
             .build()
 
+        const val MODEL_ACCURATE_120B = "openai/gpt-oss-120b"
+        const val MODEL_FAST_20B = "openai/gpt-oss-20b"
+
         val FALLBACK_MODELS: List<String> = listOf(
-            "openai/gpt-oss-20b",
-            "openai/gpt-oss-120b"
+            MODEL_ACCURATE_120B,
+            MODEL_FAST_20B
         )
     }
 }

@@ -66,6 +66,7 @@ import com.voiceagent.app.memory.LearnedSkill
 import com.voiceagent.app.memory.PersonalMemory
 import com.voiceagent.app.memory.RoutineManager
 import com.voiceagent.app.memory.SkillCache
+import com.voiceagent.app.notifications.AgentNotificationListener
 import com.voiceagent.app.voice.FloatingOverlayService
 import com.voiceagent.app.voice.VoiceManager
 import com.voiceagent.app.voice.WakeModelState
@@ -109,6 +110,7 @@ private fun VoiceAgentScreen(agentController: AgentController) {
     var hasMicPermission by remember { mutableStateOf(hasPermission(context, Manifest.permission.RECORD_AUDIO)) }
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var hasNotificationPermission by remember { mutableStateOf(hasPostNotificationsPermission(context)) }
+    var hasNotificationAccess by remember { mutableStateOf(AgentNotificationListener.isAccessEnabled(context)) }
     var hasContactsPermission by remember { mutableStateOf(hasPermission(context, Manifest.permission.READ_CONTACTS)) }
 
     var apiKey by remember { mutableStateOf(prefs.getString(KEY_API_KEY, "").orEmpty()) }
@@ -129,6 +131,12 @@ private fun VoiceAgentScreen(agentController: AgentController) {
     }
     var fastCloudSttEnabled by remember {
         mutableStateOf(prefs.getBoolean(KEY_FAST_CLOUD_STT, true))
+    }
+    var brainMode by remember {
+        mutableStateOf(
+            prefs.getString(KEY_BRAIN_MODE, BRAIN_MODE_ACCURATE).orEmpty()
+                .ifBlank { BRAIN_MODE_ACCURATE }
+        )
     }
     var selectedVoiceName by remember { mutableStateOf(VoiceManager.getSavedVoiceName(context)) }
     var selectedSlotId by remember { mutableStateOf("") }
@@ -193,6 +201,7 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         hasMicPermission = hasPermission(context, Manifest.permission.RECORD_AUDIO)
         hasOverlayPermission = Settings.canDrawOverlays(context)
         hasNotificationPermission = hasPostNotificationsPermission(context)
+        hasNotificationAccess = AgentNotificationListener.isAccessEnabled(context)
         hasContactsPermission = hasPermission(context, Manifest.permission.READ_CONTACTS)
     }
 
@@ -264,6 +273,13 @@ private fun VoiceAgentScreen(agentController: AgentController) {
                     notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             }
+        )
+
+        PermissionRow(
+            title = "Notification Access",
+            granted = hasNotificationAccess,
+            actionLabel = "Enable",
+            onAction = { openNotificationListenerSettings(context) }
         )
 
         PermissionRow(
@@ -547,14 +563,62 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         HorizontalDivider()
 
         val activeBrainLabel = when {
-            groqApiKey.isNotBlank() && apiKey.isNotBlank() ->
-                "Active Brain: Groq LPU (Primary) → Gemini (Fallback)"
-            groqApiKey.isNotBlank() ->
-                "Active Brain: Groq LPU (Primary)"
-            apiKey.isNotBlank() ->
-                "Active Brain: Gemini (Primary)"
+            groqApiKey.isNotBlank() || apiKey.isNotBlank() -> {
+                if (brainMode == BRAIN_MODE_ULTRA_FAST) {
+                    "Active Brain (Ultra-Fast): Groq 20B -> Groq 120B -> Gemini Flash-Lite"
+                } else {
+                    "Active Brain (Accurate): Groq 120B -> Gemini Flash-Lite -> Groq 20B"
+                }
+            }
             else ->
                 "Active Brain: Offline Local & Skills Only"
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "Brain Mode",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val isAccurate = brainMode != BRAIN_MODE_ULTRA_FAST
+                if (isAccurate) {
+                    Button(
+                        onClick = { },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(text = "Accurate (Default)")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            brainMode = BRAIN_MODE_ULTRA_FAST
+                            prefs.edit().putString(KEY_BRAIN_MODE, BRAIN_MODE_ULTRA_FAST).apply()
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(text = "Ultra-Fast (20B)")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = {
+                            brainMode = BRAIN_MODE_ACCURATE
+                            prefs.edit().putString(KEY_BRAIN_MODE, BRAIN_MODE_ACCURATE).apply()
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(text = "Accurate (Default)")
+                    }
+                    Button(
+                        onClick = { },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(text = "Ultra-Fast (20B)")
+                    }
+                }
+            }
         }
         Surface(
             color = MaterialTheme.colorScheme.secondaryContainer,
@@ -1112,6 +1176,17 @@ private fun openOverlaySettings(context: Context) {
     }
 }
 
+private fun openNotificationListenerSettings(context: Context) {
+    try {
+        val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to open Notification Listener Settings", e)
+    }
+}
+
 private fun isAccessibilityServiceEnabled(context: Context): Boolean {
     if (AgentAccessibilityService.instance != null) {
         return true
@@ -1141,4 +1216,7 @@ private const val KEY_SHOW_FLOATING_ICON = "show_floating_icon"
 private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
 private const val KEY_CUSTOM_WAKE_WORD = "custom_wake_word"
 private const val KEY_FAST_CLOUD_STT = "fast_cloud_stt_enabled"
+private const val KEY_BRAIN_MODE = "brain_mode"
+private const val BRAIN_MODE_ACCURATE = "accurate"
+private const val BRAIN_MODE_ULTRA_FAST = "ultra_fast"
 private const val DEFAULT_WAKE_WORD = "hey nova"

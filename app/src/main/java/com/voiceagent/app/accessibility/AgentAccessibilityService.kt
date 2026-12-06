@@ -244,6 +244,15 @@ class AgentAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Clears the pre-parsed live UI cache immediately (call after state-changing UI actions).
+     */
+    fun invalidateUiCache() {
+        debounceJob?.cancel()
+        debounceJob = null
+        clearLiveSnapshot()
+    }
+
     private fun clearLiveSnapshot() {
         cachedCompactUi.set("")
         cachedPackageName.set("")
@@ -260,7 +269,7 @@ class AgentAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "VoiceAgent"
         private const val CACHE_DEBOUNCE_MS = 120L
-        private const val CACHE_FRESH_TTL_MS = 1500L
+        private const val CACHE_FRESH_TTL_MS = 500L
 
         @Volatile
         var instance: AgentAccessibilityService? = null

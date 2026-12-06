@@ -2,4 +2,5 @@
     <string name="app_name">Jarvis</string>
     <string name="accessibility_service_label">Jarvis Screen Control</string>
     <string name="accessibility_service_description">Allows Jarvis to read screen elements and perform taps, text input, and navigation on your behalf.</string>
+    <string name="notification_listener_label">Jarvis Notification Reader</string>
 </resources>

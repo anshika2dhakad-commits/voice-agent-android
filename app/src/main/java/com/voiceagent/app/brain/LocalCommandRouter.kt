@@ -23,6 +23,7 @@ import com.voiceagent.app.accessibility.AgentAccessibilityService
 import com.voiceagent.app.memory.PersonalMemory
 import com.voiceagent.app.memory.RoutineManager
 import com.voiceagent.app.memory.SkillCache
+import com.voiceagent.app.notifications.AgentNotificationListener
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
@@ -300,6 +301,7 @@ class LocalCommandRouter {
         lower: String,
         service: AgentAccessibilityService
     ): RouteResult? {
+        handleNotificationRead(lower, service)?.let { return it }
         handleNavigationAndScreen(lower, service)?.let { return it }
         handleSettings(lower, service)?.let { return it }
         handleMediaControls(lower, service)?.let { return it }
@@ -312,6 +314,37 @@ class LocalCommandRouter {
         handleCallContact(original, service)?.let { return it }
         handleSingleOpenApp(original, service)?.let { return it }
         return null
+    }
+
+    private fun handleNotificationRead(
+        lower: String,
+        context: Context
+    ): RouteResult? {
+        val cleanLower = lower.trim().trimEnd('.', ',', '?', '!').trim()
+        if (cleanLower !in READ_NOTIFICATION_PHRASES) {
+            return null
+        }
+
+        val listener = AgentNotificationListener.instance
+        if (listener == null) {
+            try {
+                val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to open Notification Listener Settings", e)
+            }
+            return RouteResult.Handled(
+                "Please enable Notification Access for me so I can read your notifications."
+            )
+        }
+
+        val list = listener.getReadableNotifications(5)
+        if (list.isEmpty()) {
+            return RouteResult.Handled("You have no new notifications.")
+        }
+        return RouteResult.Handled("You have ${list.size} notifications. ${list.joinToString(". ")}")
     }
 
     private fun handleNavigationAndScreen(
@@ -1005,6 +1038,17 @@ class LocalCommandRouter {
         private const val DEFAULT_WAKE_WORD = "hey nova"
         private const val APP_LAUNCH_SETTLE_MS = 1200L
         private const val ROUTINE_STEP_DELAY_MS = 250L
+
+        private val READ_NOTIFICATION_PHRASES = setOf(
+            "read my notifications",
+            "read notifications",
+            "check notifications",
+            "check my notifications",
+            "any notifications",
+            "what are my notifications",
+            "show my notifications",
+            "do i have any notifications"
+        )
 
         private val IDENTITY_PHRASES = setOf(
             "who are you",

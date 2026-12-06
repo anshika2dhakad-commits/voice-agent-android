@@ -1,5 +1,6 @@
 package com.voiceagent.app.brain
 
+import android.content.Context
 import android.os.SystemClock
 import android.util.Log
 import com.voiceagent.app.accessibility.AgentAccessibilityService
@@ -479,6 +480,7 @@ class AgentController(
                             handOffSkillToGemini(apiKey, resolvedGoal, "open_app($targetApp)")
                             return
                         }
+                        activeService.invalidateUiCache()
                         recordSkillReplayStep("open_app($targetApp)", step.copy(targetLabel = targetApp))
                         _events.tryEmit(AgentEvent.Speak("Opening $targetApp"))
                         waitForUiSettle(activeService, minWaitMs = 450L, maxWaitMs = 1200L)
@@ -516,11 +518,12 @@ class AgentController(
                             return
                         }
 
-                        val clicked = activeService.executeAction { clickById(nodeId) }
+                        val clicked = activeService.executeAction { clickById(nodeId, targetLabel) }
                         if (!clicked) {
                             handOffSkillToGemini(apiKey, resolvedGoal, "click($targetLabel)")
                             return
                         }
+                        activeService.invalidateUiCache()
                         recordSkillReplayStep("click($targetLabel)", step.copy(targetLabel = targetLabel))
                         waitForUiSettle(activeService, minWaitMs = 250L, maxWaitMs = 900L)
                     }
@@ -550,6 +553,7 @@ class AgentController(
                             handOffSkillToGemini(apiKey, resolvedGoal, "scroll($direction)")
                             return
                         }
+                        activeService.invalidateUiCache()
                         recordSkillReplayStep("scroll($direction)", step.copy(targetLabel = direction))
                         waitForUiSettle(activeService, minWaitMs = 250L, maxWaitMs = 900L)
                     }
@@ -701,10 +705,12 @@ class AgentController(
                 )
 
                 updateStatus("Step $step/$MAX_STEPS: Thinking...", "Thinking...")
+                val brainMode = readBrainMode(service)
                 val brainResult = requestNextBrainTurn(
                     geminiApiKey = apiKey,
                     userPrompt = userPrompt,
-                    geminiModels = modelsToUse
+                    geminiModels = modelsToUse,
+                    brainMode = brainMode
                 )
 
                 if (!isActive) break
@@ -771,48 +777,130 @@ class AgentController(
     private fun hasAnyApiKey(): Boolean =
         currentGroqApiKey.isNotEmpty() || currentApiKey.isNotEmpty()
 
+    private fun readBrainMode(context: Context): String {
+        return try {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_BRAIN_MODE, BRAIN_MODE_ACCURATE)
+                .orEmpty()
+                .ifBlank { BRAIN_MODE_ACCURATE }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read brain_mode preference: ${e.message}")
+            BRAIN_MODE_ACCURATE
+        }
+    }
+
     private suspend fun requestNextBrainTurn(
         geminiApiKey: String,
         userPrompt: String,
-        geminiModels: List<String>
+        geminiModels: List<String>,
+        brainMode: String
     ): BrainTurnResult {
+        if (brainMode == BRAIN_MODE_ULTRA_FAST) {
+            if (currentGroqApiKey.isNotEmpty()) {
+                when (val groqResult = groqClient.generateAction(
+                    apiKey = currentGroqApiKey,
+                    systemPrompt = AgentPrompts.SYSTEM_PROMPT,
+                    userPrompt = userPrompt,
+                    models = listOf(GroqClient.MODEL_FAST_20B, GroqClient.MODEL_ACCURATE_120B)
+                )) {
+                    is GroqResult.Success -> {
+                        return BrainTurnResult.Success(
+                            rawJson = groqResult.rawJson,
+                            providerLabel = "groq/${groqResult.modelUsed}, ${groqResult.latencyMs}ms"
+                        )
+                    }
+                    is GroqResult.Failure -> {
+                        Log.w(TAG, "Groq Ultra-Fast failed (${groqResult.message}); falling back to Gemini.")
+                        if (geminiApiKey.isEmpty()) {
+                            return BrainTurnResult.Error("Groq failed (${groqResult.message}) and no Gemini API key is set.")
+                        }
+                    }
+                }
+            }
+
+            val geminiStartMs = SystemClock.elapsedRealtime()
+            return when (val geminiResult = geminiClient.generateAction(
+                apiKey = geminiApiKey,
+                systemPrompt = AgentPrompts.SYSTEM_PROMPT,
+                userPrompt = userPrompt,
+                models = geminiModels
+            )) {
+                is GeminiResult.Success -> {
+                    val latencyMs = SystemClock.elapsedRealtime() - geminiStartMs
+                    BrainTurnResult.Success(
+                        rawJson = geminiResult.rawJson,
+                        providerLabel = "gemini/${geminiResult.modelUsed}, ${latencyMs}ms"
+                    )
+                }
+                is GeminiResult.Error -> BrainTurnResult.Error(geminiResult.message)
+            }
+        }
+
+        // Accurate (Default): 120B -> Gemini Flash-Lite -> 20B
+        var lastError = ""
         if (currentGroqApiKey.isNotEmpty()) {
-            when (val groqResult = groqClient.generateAction(
+            when (val groq120 = groqClient.generateAction(
                 apiKey = currentGroqApiKey,
                 systemPrompt = AgentPrompts.SYSTEM_PROMPT,
-                userPrompt = userPrompt
+                userPrompt = userPrompt,
+                models = listOf(GroqClient.MODEL_ACCURATE_120B)
             )) {
                 is GroqResult.Success -> {
                     return BrainTurnResult.Success(
-                        rawJson = groqResult.rawJson,
-                        providerLabel = "groq/${groqResult.modelUsed}, ${groqResult.latencyMs}ms"
+                        rawJson = groq120.rawJson,
+                        providerLabel = "groq/${groq120.modelUsed}, ${groq120.latencyMs}ms"
                     )
                 }
                 is GroqResult.Failure -> {
-                    Log.w(TAG, "Groq failed (${groqResult.message}); falling back to Gemini.")
-                    if (geminiApiKey.isEmpty()) {
-                        return BrainTurnResult.Error("Groq failed (${groqResult.message}) and no Gemini API key is set.")
-                    }
+                    lastError = groq120.message
+                    Log.w(TAG, "Groq 120B failed (${groq120.message}); trying Gemini before 20B.")
                 }
             }
         }
 
-        val geminiStartMs = SystemClock.elapsedRealtime()
-        return when (val geminiResult = geminiClient.generateAction(
-            apiKey = geminiApiKey,
-            systemPrompt = AgentPrompts.SYSTEM_PROMPT,
-            userPrompt = userPrompt,
-            models = geminiModels
-        )) {
-            is GeminiResult.Success -> {
-                val latencyMs = SystemClock.elapsedRealtime() - geminiStartMs
-                BrainTurnResult.Success(
-                    rawJson = geminiResult.rawJson,
-                    providerLabel = "gemini/${geminiResult.modelUsed}, ${latencyMs}ms"
-                )
+        if (geminiApiKey.isNotEmpty()) {
+            val geminiStartMs = SystemClock.elapsedRealtime()
+            when (val geminiResult = geminiClient.generateAction(
+                apiKey = geminiApiKey,
+                systemPrompt = AgentPrompts.SYSTEM_PROMPT,
+                userPrompt = userPrompt,
+                models = geminiModels
+            )) {
+                is GeminiResult.Success -> {
+                    val latencyMs = SystemClock.elapsedRealtime() - geminiStartMs
+                    return BrainTurnResult.Success(
+                        rawJson = geminiResult.rawJson,
+                        providerLabel = "gemini/${geminiResult.modelUsed}, ${latencyMs}ms"
+                    )
+                }
+                is GeminiResult.Error -> {
+                    lastError = geminiResult.message
+                    Log.w(TAG, "Gemini fallback failed (${geminiResult.message}); trying Groq 20B.")
+                }
             }
-            is GeminiResult.Error -> BrainTurnResult.Error(geminiResult.message)
         }
+
+        if (currentGroqApiKey.isNotEmpty()) {
+            when (val groq20 = groqClient.generateAction(
+                apiKey = currentGroqApiKey,
+                systemPrompt = AgentPrompts.SYSTEM_PROMPT,
+                userPrompt = userPrompt,
+                models = listOf(GroqClient.MODEL_FAST_20B)
+            )) {
+                is GroqResult.Success -> {
+                    return BrainTurnResult.Success(
+                        rawJson = groq20.rawJson,
+                        providerLabel = "groq/${groq20.modelUsed}, ${groq20.latencyMs}ms"
+                    )
+                }
+                is GroqResult.Failure -> {
+                    lastError = groq20.message
+                }
+            }
+        }
+
+        return BrainTurnResult.Error(lastError.ifEmpty { "No configured brain provider succeeded." })
     }
 
     private suspend fun executeActionBatch(
@@ -927,6 +1015,7 @@ class AgentController(
                 if (!success) failedStepsInTask++
                 recordStep(step, modelUsed, "open_app(${action.appName}) — ${action.reason}", action.reason, success)
                 if (success) {
+                    service.invalidateUiCache()
                     recordedSkillSteps.add(SkillStep(SkillCache.ACTION_OPEN_APP, action.appName, ""))
                     _events.tryEmit(AgentEvent.Speak("Opening ${action.appName}"))
                 }
@@ -935,6 +1024,9 @@ class AgentController(
             is AgentAction.OpenPlayStore -> {
                 val success = service.executeAction { openPlayStore(action.appName) }
                 if (!success) failedStepsInTask++
+                if (success) {
+                    service.invalidateUiCache()
+                }
                 recordStep(step, modelUsed, "open_play_store(${action.appName}) — ${action.reason}", action.reason, success)
                 ActionExecutionOutcome(StepOutcome.SETTLE_OPEN, succeeded = success)
             }
@@ -969,6 +1061,7 @@ class AgentController(
                 val success = service.executeAction { scroll(action.direction) }
                 if (!success) failedStepsInTask++
                 val scrollHint = if (success) {
+                    service.invalidateUiCache()
                     action.reason
                 } else {
                     "${action.reason} (cannot scroll ${action.direction}; use Search, tap a visible item, or go_back instead)"
@@ -981,13 +1074,13 @@ class AgentController(
             }
             is AgentAction.GoBack -> {
                 val success = service.executeAction { pressBack() }
-                if (!success) failedStepsInTask++
+                if (success) service.invalidateUiCache() else failedStepsInTask++
                 recordStep(step, modelUsed, "go_back — ${action.reason}", action.reason, success)
                 ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
             }
             is AgentAction.GoHome -> {
                 val success = service.executeAction { pressHome() }
-                if (!success) failedStepsInTask++
+                if (success) service.invalidateUiCache() else failedStepsInTask++
                 recordStep(step, modelUsed, "go_home — ${action.reason}", action.reason, success)
                 ActionExecutionOutcome(StepOutcome.SETTLE_OPEN, succeeded = success)
             }
@@ -1006,12 +1099,15 @@ class AgentController(
             Log.w(TAG, "Failed to inspect label for node ${action.id}", e)
             ""
         }
+        val effectiveLabel = action.label.ifBlank { clickedLabel }
 
-        if (SafetyGuard.isSensitiveAction(clickedLabel) && confirmedNodeId != action.id) {
-            val question = "Should I tap $clickedLabel?"
+        if ((SafetyGuard.isSensitiveAction(clickedLabel) || SafetyGuard.isSensitiveAction(action.label)) &&
+            confirmedNodeId != action.id
+        ) {
+            val question = "Should I tap $effectiveLabel?"
             pendingConfirmClick = PendingClick(step = step, modelUsed = modelUsed, action = action)
             lastAskedQuestion = question
-            val logLine = "Step $step/$MAX_STEPS [safety]: Sensitive action '$clickedLabel' — asking confirmation."
+            val logLine = "Step $step/$MAX_STEPS [safety]: Sensitive action '$effectiveLabel' — asking confirmation."
             Log.i(TAG, logLine)
             appendLog(logLine)
             _uiState.update {
@@ -1032,7 +1128,7 @@ class AgentController(
         }
 
         val inPlayStore = service.executeAction { isForegroundPackage(PLAY_STORE_PACKAGE) }
-        val isInstallClick = inPlayStore && clickedLabel.equals("install", ignoreCase = true)
+        val isInstallClick = inPlayStore && effectiveLabel.equals("install", ignoreCase = true)
 
         val actionKey = "click#${action.id}"
         if (actionKey in failedActionsForScreen) {
@@ -1042,16 +1138,28 @@ class AgentController(
             return ActionExecutionOutcome(StepOutcome.NO_DELAY, succeeded = false)
         }
 
-        val success = service.executeAction { clickById(action.id) }
+        val success = service.executeAction { clickById(action.id, action.label) }
         if (success) {
-            recordStep(step, modelUsed, "click(#${action.id}) — ${action.reason}", action.reason, true)
-            if (!isInstallClick && clickedLabel.isNotBlank()) {
-                recordedSkillSteps.add(SkillStep(SkillCache.ACTION_CLICK_LABEL, clickedLabel, ""))
+            service.invalidateUiCache()
+            recordStep(
+                step,
+                modelUsed,
+                "click(#${action.id}, \"$effectiveLabel\") — ${action.reason}",
+                action.reason,
+                true
+            )
+            if (!isInstallClick && effectiveLabel.isNotBlank()) {
+                recordedSkillSteps.add(SkillStep(SkillCache.ACTION_CLICK_LABEL, effectiveLabel, ""))
             }
         } else {
             failedStepsInTask++
             failedActionsForScreen.add(actionKey)
-            val strictFail = "Action click(#${action.id}) FAILED. Do NOT repeat it; choose a different node, scroll, or use Search."
+            val failDetail = service.actionExecutor.lastClickFailureDetail
+            val strictFail = if (failDetail.isNotEmpty()) {
+                failDetail
+            } else {
+                "Action click(#${action.id}) FAILED. Do NOT repeat it; choose a different node, scroll, or use Search."
+            }
             recordStep(step, modelUsed, strictFail, action.reason, false)
         }
         return if (success && isInstallClick) {
@@ -1217,6 +1325,10 @@ class AgentController(
         val instance: AgentController by lazy { AgentController() }
 
         private const val TAG = "VoiceAgent"
+        private const val PREFS_NAME = "voice_agent_prefs"
+        private const val KEY_BRAIN_MODE = "brain_mode"
+        private const val BRAIN_MODE_ACCURATE = "accurate"
+        private const val BRAIN_MODE_ULTRA_FAST = "ultra_fast"
         private const val MAX_STEPS = 12
         private const val INTRA_BATCH_DELAY_MS = 150L
         private const val TRANSIENT_SCREEN_RETRY_MS = 350L
