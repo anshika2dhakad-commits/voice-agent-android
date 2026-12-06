@@ -283,6 +283,183 @@ class ActionExecutor(
      * match and auto-corrects before tapping (or fails safely with [lastClickFailureDetail]).
      */
     fun clickById(id: Int, expectedLabel: String? = null): Boolean {
+        val node = resolveTargetNode(id, expectedLabel, actionVerb = "Click") ?: return false
+        return try {
+            performClickOrCoordinateTap(node, id)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to click node $id", e)
+            false
+        }
+    }
+
+    /**
+     * Long-presses the node mapped to [id] (trying [AccessibilityNodeInfo.ACTION_LONG_CLICK]
+     * first, then falling back to a 700ms physical long-press gesture at the node's center).
+     */
+    fun longPressById(id: Int, expectedLabel: String? = null): Boolean {
+        val node = resolveTargetNode(id, expectedLabel, actionVerb = "Long-press") ?: return false
+        return try {
+            val longTarget = findTargetInAncestorsOrSelf(node) { it.isLongClickable }
+            if (longTarget != null && longTarget.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
+                return true
+            }
+            val center = getNodeCenterOrNull(node, id, "longPressById") ?: return false
+            longPressAt(center.first, center.second)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to long-press node $id", e)
+            false
+        }
+    }
+
+    /**
+     * Double-taps the node mapped to [id] using two rapid physical taps at the node's bounds center.
+     */
+    fun doubleTapById(id: Int, expectedLabel: String? = null): Boolean {
+        val node = resolveTargetNode(id, expectedLabel, actionVerb = "Double-tap") ?: return false
+        return try {
+            val center = getNodeCenterOrNull(node, id, "doubleTapById") ?: return false
+            doubleTapAt(center.first, center.second)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to double-tap node $id", e)
+            false
+        }
+    }
+
+    /**
+     * Dispatches a brief physical single tap at screen coordinates ([x], [y]).
+     */
+    fun tapAt(x: Float, y: Float): Boolean {
+        if (!isValidCoordinate(x, y)) return false
+        return dispatchPointStroke(x, y, TAP_GESTURE_DURATION_MS, "tapAt")
+    }
+
+    /**
+     * Dispatches a 700ms physical long-press gesture at screen coordinates ([x], [y]).
+     */
+    fun longPressAt(x: Float, y: Float): Boolean {
+        if (!isValidCoordinate(x, y)) return false
+        return dispatchPointStroke(x, y, LONG_PRESS_GESTURE_DURATION_MS, "longPressAt")
+    }
+
+    /**
+     * Dispatches two rapid 25ms taps separated by an 80ms gap at ([x], [y]).
+     */
+    fun doubleTapAt(x: Float, y: Float): Boolean {
+        if (!isValidCoordinate(x, y)) return false
+        return try {
+            val firstStroke = GestureDescription.StrokeDescription(
+                Path().apply { moveTo(x, y) },
+                0L,
+                DOUBLE_TAP_DURATION_MS
+            )
+            val secondStartMs = DOUBLE_TAP_DURATION_MS + DOUBLE_TAP_GAP_MS
+            val secondStroke = GestureDescription.StrokeDescription(
+                Path().apply { moveTo(x, y) },
+                secondStartMs,
+                DOUBLE_TAP_DURATION_MS
+            )
+            val gesture = GestureDescription.Builder()
+                .addStroke(firstStroke)
+                .addStroke(secondStroke)
+                .build()
+            val dispatched = service.dispatchGesture(gesture, null, null)
+            Log.i(TAG, "doubleTapAt(${x.toInt()},${y.toInt()}) -> dispatched=$dispatched")
+            dispatched
+        } catch (e: Exception) {
+            Log.e(TAG, "doubleTapAt(${x.toInt()},${y.toInt()}) failed", e)
+            false
+        }
+    }
+
+    /**
+     * Performs a two-finger pinch gesture around the screen center (`zoomIn = true` spreads fingers apart;
+     * `zoomIn = false` pinches fingers together).
+     */
+    fun pinchZoom(zoomIn: Boolean): Boolean {
+        return try {
+            val metrics = service.resources.displayMetrics
+            val width = metrics.widthPixels.toFloat()
+            val height = metrics.heightPixels.toFloat()
+            if (width <= 0f || height <= 0f) {
+                Log.w(TAG, "pinchZoom: invalid screen metrics ${metrics.widthPixels}x${metrics.heightPixels}")
+                return false
+            }
+
+            val midY = height * 0.5f
+            val (f1StartX, f1EndX, f2StartX, f2EndX) = if (zoomIn) {
+                QuadFloat(width * 0.40f, width * 0.15f, width * 0.60f, width * 0.85f)
+            } else {
+                QuadFloat(width * 0.15f, width * 0.40f, width * 0.85f, width * 0.60f)
+            }
+
+            val stroke1 = GestureDescription.StrokeDescription(
+                Path().apply {
+                    moveTo(f1StartX, midY)
+                    lineTo(f1EndX, midY)
+                },
+                0L,
+                PINCH_GESTURE_DURATION_MS
+            )
+            val stroke2 = GestureDescription.StrokeDescription(
+                Path().apply {
+                    moveTo(f2StartX, midY)
+                    lineTo(f2EndX, midY)
+                },
+                0L,
+                PINCH_GESTURE_DURATION_MS
+            )
+
+            val gesture = GestureDescription.Builder()
+                .addStroke(stroke1)
+                .addStroke(stroke2)
+                .build()
+            val dispatched = service.dispatchGesture(gesture, null, null)
+            Log.i(TAG, "pinchZoom(zoomIn=$zoomIn) -> dispatched=$dispatched")
+            dispatched
+        } catch (e: Exception) {
+            Log.e(TAG, "pinchZoom(zoomIn=$zoomIn) failed", e)
+            false
+        }
+    }
+
+    /**
+     * Drags from the center bounds of cached node [fromId] to cached node [toId] over 400ms.
+     */
+    fun drag(fromId: Int, toId: Int): Boolean {
+        val fromNode = treeParser.getNode(fromId)
+        val toNode = treeParser.getNode(toId)
+        if (fromNode == null || toNode == null) {
+            Log.w(TAG, "drag: missing node (fromId=$fromId found=${fromNode != null}, toId=$toId found=${toNode != null})")
+            return false
+        }
+
+        return try {
+            val fromCenter = getNodeCenterOrNull(fromNode, fromId, "drag(from)") ?: return false
+            val toCenter = getNodeCenterOrNull(toNode, toId, "drag(to)") ?: return false
+            val path = Path().apply {
+                moveTo(fromCenter.first, fromCenter.second)
+                lineTo(toCenter.first, toCenter.second)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, DRAG_GESTURE_DURATION_MS)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            val dispatched = service.dispatchGesture(gesture, null, null)
+            Log.i(
+                TAG,
+                "drag(#$fromId -> #$toId: ${fromCenter.first.toInt()},${fromCenter.second.toInt()} -> " +
+                    "${toCenter.first.toInt()},${toCenter.second.toInt()}) -> dispatched=$dispatched"
+            )
+            dispatched
+        } catch (e: Exception) {
+            Log.e(TAG, "drag(#$fromId -> #$toId) failed", e)
+            false
+        }
+    }
+
+    private fun resolveTargetNode(
+        id: Int,
+        expectedLabel: String?,
+        actionVerb: String
+    ): AccessibilityNodeInfo? {
         lastClickFailureDetail = ""
         val cleanExpected = expectedLabel?.trim().orEmpty()
         val node = treeParser.getNode(id)
@@ -293,17 +470,17 @@ class ActionExecutor(
                 if (freshMatch != null) {
                     Log.i(
                         TAG,
-                        "Click auto-corrected: requested #$id but tapped verified match for '$cleanExpected'"
+                        "$actionVerb auto-corrected: requested #$id but matched '$cleanExpected'"
                     )
-                    return performClickOrCoordinateTap(freshMatch, id)
+                    return freshMatch
                 }
                 lastClickFailureDetail =
                     "Target '$cleanExpected' not found on current screen (node #$id was '<unavailable>'). Use Search or scroll."
                 Log.w(TAG, lastClickFailureDetail)
-                return false
+                return null
             }
-            Log.w(TAG, "clickById: node $id not found in current tree")
-            return false
+            Log.w(TAG, "$actionVerb: node $id not found in current tree")
+            return null
         }
 
         return try {
@@ -313,19 +490,55 @@ class ActionExecutor(
                 if (freshMatch != null) {
                     Log.i(
                         TAG,
-                        "Click auto-corrected: requested #$id but tapped verified match for '$cleanExpected'"
+                        "$actionVerb auto-corrected: requested #$id but matched '$cleanExpected'"
                     )
-                    return performClickOrCoordinateTap(freshMatch, id)
+                    return freshMatch
                 }
                 lastClickFailureDetail =
                     "Target '$cleanExpected' not found on current screen (node #$id was '$actualText'). Use Search or scroll."
                 Log.w(TAG, lastClickFailureDetail)
-                return false
+                return null
             }
-
-            performClickOrCoordinateTap(node, id)
+            node
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to click node $id", e)
+            Log.e(TAG, "$actionVerb resolution failed for node $id", e)
+            null
+        }
+    }
+
+    private fun getNodeCenterOrNull(
+        node: AccessibilityNodeInfo,
+        id: Int,
+        caller: String
+    ): Pair<Float, Float>? {
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (rect.isEmpty || rect.centerX() < 0 || rect.centerY() < 0) {
+            Log.w(TAG, "$caller skipped for node $id: empty bounds $rect")
+            return null
+        }
+        return rect.centerX().toFloat() to rect.centerY().toFloat()
+    }
+
+    private fun isValidCoordinate(x: Float, y: Float): Boolean {
+        return x.isFinite() && y.isFinite() && x >= 0f && y >= 0f
+    }
+
+    private fun dispatchPointStroke(
+        x: Float,
+        y: Float,
+        durationMs: Long,
+        caller: String
+    ): Boolean {
+        return try {
+            val path = Path().apply { moveTo(x, y) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            val dispatched = service.dispatchGesture(gesture, null, null)
+            Log.i(TAG, "$caller(${x.toInt()},${y.toInt()}, ${durationMs}ms) -> dispatched=$dispatched")
+            dispatched
+        } catch (e: Exception) {
+            Log.e(TAG, "$caller failed at (${x.toInt()},${y.toInt()})", e)
             false
         }
     }
@@ -415,21 +628,8 @@ class ActionExecutor(
 
     private fun performCoordinateTapFallback(node: AccessibilityNodeInfo, id: Int): Boolean {
         return try {
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
-            if (rect.isEmpty || rect.centerX() < 0 || rect.centerY() < 0) {
-                Log.w(TAG, "Coordinate tap fallback skipped for node $id: empty bounds $rect")
-                return false
-            }
-
-            val tapX = rect.centerX().toFloat()
-            val tapY = rect.centerY().toFloat()
-            val path = Path().apply { moveTo(tapX, tapY) }
-            val stroke = GestureDescription.StrokeDescription(path, 0L, TAP_GESTURE_DURATION_MS)
-            val gesture = GestureDescription.Builder().addStroke(stroke).build()
-            val dispatched = service.dispatchGesture(gesture, null, null)
-            Log.i(TAG, "Coordinate tap fallback for node $id at (${tapX.toInt()},${tapY.toInt()}) -> dispatched=$dispatched")
-            dispatched
+            val center = getNodeCenterOrNull(node, id, "Coordinate tap fallback") ?: return false
+            tapAt(center.first, center.second)
         } catch (e: Exception) {
             Log.e(TAG, "Coordinate tap fallback failed for node $id", e)
             false
@@ -661,10 +861,17 @@ class ActionExecutor(
     }
 
     private fun findClickableTarget(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        return findTargetInAncestorsOrSelf(node) { it.isClickable }
+    }
+
+    private inline fun findTargetInAncestorsOrSelf(
+        node: AccessibilityNodeInfo,
+        predicate: (AccessibilityNodeInfo) -> Boolean
+    ): AccessibilityNodeInfo? {
         var current: AccessibilityNodeInfo? = node
         var hops = 0
         while (current != null && hops <= MAX_PARENT_HOPS) {
-            if (current.isClickable) {
+            if (predicate(current)) {
                 return current
             }
             current = current.parent
@@ -764,11 +971,23 @@ class ActionExecutor(
         return null
     }
 
+    private data class QuadFloat(
+        val a: Float,
+        val b: Float,
+        val c: Float,
+        val d: Float
+    )
+
     companion object {
         private const val TAG = "VoiceAgent"
         private const val MAX_PARENT_HOPS = 6
         private const val MAX_SCROLL_SEARCH_DEPTH = 30
         private const val TAP_GESTURE_DURATION_MS = 15L
+        private const val LONG_PRESS_GESTURE_DURATION_MS = 700L
+        private const val DOUBLE_TAP_DURATION_MS = 25L
+        private const val DOUBLE_TAP_GAP_MS = 80L
+        private const val PINCH_GESTURE_DURATION_MS = 300L
+        private const val DRAG_GESTURE_DURATION_MS = 400L
         private const val SWIPE_GESTURE_DURATION_MS = 220L
         private val LEADING_CONNECTOR_REGEX = Regex("^(?:and|then)\\b\\s*|^,\\s*", RegexOption.IGNORE_CASE)
     }

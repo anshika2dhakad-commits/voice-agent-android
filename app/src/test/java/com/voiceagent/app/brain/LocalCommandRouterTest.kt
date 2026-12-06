@@ -82,4 +82,53 @@ class LocalCommandRouterTest {
         assertTrue(LocalCommandRouter.isDocumentVaultQuery("check my saved document for refund policy"))
         assertFalse(LocalCommandRouter.isDocumentVaultQuery("call Rahul"))
     }
+
+    @Test
+    fun parseOverlayOrGestureCommand_handlesNumberedOverlayAndGestures() {
+        assertEquals(
+            LocalOverlayOrGestureAction.ShowNumbers,
+            LocalCommandRouter.parseOverlayOrGestureCommand("show numbers")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.HideNumbers,
+            LocalCommandRouter.parseOverlayOrGestureCommand("hide numbers")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(4),
+            LocalCommandRouter.parseOverlayOrGestureCommand("click 4")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(4),
+            LocalCommandRouter.parseOverlayOrGestureCommand("tap 4")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(4),
+            LocalCommandRouter.parseOverlayOrGestureCommand("open 4")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(4),
+            LocalCommandRouter.parseOverlayOrGestureCommand("number 4")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.LongPressNumber(2),
+            LocalCommandRouter.parseOverlayOrGestureCommand("long press 2")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.LongPressNumber(2),
+            LocalCommandRouter.parseOverlayOrGestureCommand("hold 2")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.DoubleTapNumber(3),
+            LocalCommandRouter.parseOverlayOrGestureCommand("double tap 3")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.ZoomIn,
+            LocalCommandRouter.parseOverlayOrGestureCommand("zoom in")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.ZoomOut,
+            LocalCommandRouter.parseOverlayOrGestureCommand("zoom out")
+        )
+        assertNull(LocalCommandRouter.parseOverlayOrGestureCommand("open whatsapp"))
+    }
 }

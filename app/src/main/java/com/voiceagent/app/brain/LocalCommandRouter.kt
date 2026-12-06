@@ -28,6 +28,8 @@ import com.voiceagent.app.memory.PersonalMemory
 import com.voiceagent.app.memory.RoutineManager
 import com.voiceagent.app.memory.SkillCache
 import com.voiceagent.app.notifications.AgentNotificationListener
+import com.voiceagent.app.safety.SafetyGuard
+import com.voiceagent.app.voice.NumberOverlayManager
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
@@ -47,6 +49,19 @@ sealed class RouteResult {
         val remainingGoal: String
     ) : RouteResult()
     object NotHandled : RouteResult()
+}
+
+/**
+ * Pure classification result for 0-API visual numbered overlay and gesture commands.
+ */
+sealed class LocalOverlayOrGestureAction {
+    object ShowNumbers : LocalOverlayOrGestureAction()
+    object HideNumbers : LocalOverlayOrGestureAction()
+    data class TapNumber(val number: Int) : LocalOverlayOrGestureAction()
+    data class LongPressNumber(val number: Int) : LocalOverlayOrGestureAction()
+    data class DoubleTapNumber(val number: Int) : LocalOverlayOrGestureAction()
+    object ZoomIn : LocalOverlayOrGestureAction()
+    object ZoomOut : LocalOverlayOrGestureAction()
 }
 
 /**
@@ -355,6 +370,7 @@ class LocalCommandRouter {
     ): RouteResult? {
         handleNotificationRead(lower, service)?.let { return it }
         handleNavigationAndScreen(lower, service)?.let { return it }
+        handleOverlayOrGesture(lower, service)?.let { return it }
         handleSettings(lower, service)?.let { return it }
         handleMediaControls(lower, service)?.let { return it }
         handleDeepLinks(original, lower, service)?.let { return it }
@@ -431,6 +447,105 @@ class LocalCommandRouter {
             "lock screen", "lock the screen", "lock phone", "lock the phone" ->
                 if (service.executeAction { lockScreen() }) RouteResult.Handled("Locked screen.") else RouteResult.NotHandled
             else -> null
+        }
+    }
+
+    private fun handleOverlayOrGesture(
+        lower: String,
+        service: AgentAccessibilityService
+    ): RouteResult? {
+        return when (val parsed = parseOverlayOrGestureCommand(lower)) {
+            null -> null
+            is LocalOverlayOrGestureAction.ShowNumbers -> {
+                if (service.isBlockedScreen()) {
+                    RouteResult.Handled("Cannot show numbers on protected banking or password screens.")
+                } else if (!Settings.canDrawOverlays(service)) {
+                    RouteResult.Handled("Please enable Display over other apps permission to show numbers.")
+                } else {
+                    val count = NumberOverlayManager.showNumbers(service)
+                    if (count > 0) {
+                        RouteResult.Handled(
+                            "Showing $count numbered items. Say click or long press followed by a number."
+                        )
+                    } else {
+                        RouteResult.Handled("No clickable items found on screen.")
+                    }
+                }
+            }
+            is LocalOverlayOrGestureAction.HideNumbers -> {
+                NumberOverlayManager.hideNumbers()
+                RouteResult.Handled("Hid numbered items.")
+            }
+            is LocalOverlayOrGestureAction.TapNumber -> {
+                executeNumberedOverlayAction(
+                    number = parsed.number,
+                    verb = "Tapped",
+                    service = service
+                ) { x, y -> tapAt(x, y) }
+            }
+            is LocalOverlayOrGestureAction.LongPressNumber -> {
+                executeNumberedOverlayAction(
+                    number = parsed.number,
+                    verb = "Long pressed",
+                    service = service
+                ) { x, y -> longPressAt(x, y) }
+            }
+            is LocalOverlayOrGestureAction.DoubleTapNumber -> {
+                executeNumberedOverlayAction(
+                    number = parsed.number,
+                    verb = "Double tapped",
+                    service = service
+                ) { x, y -> doubleTapAt(x, y) }
+            }
+            is LocalOverlayOrGestureAction.ZoomIn -> {
+                if (service.executeAction { pinchZoom(zoomIn = true) }) {
+                    service.invalidateUiCache()
+                    RouteResult.Handled("Zoomed in.")
+                } else {
+                    RouteResult.NotHandled
+                }
+            }
+            is LocalOverlayOrGestureAction.ZoomOut -> {
+                if (service.executeAction { pinchZoom(zoomIn = false) }) {
+                    service.invalidateUiCache()
+                    RouteResult.Handled("Zoomed out.")
+                } else {
+                    RouteResult.NotHandled
+                }
+            }
+        }
+    }
+
+    private fun executeNumberedOverlayAction(
+        number: Int,
+        verb: String,
+        service: AgentAccessibilityService,
+        gestureBlock: com.voiceagent.app.accessibility.ActionExecutor.(Float, Float) -> Boolean
+    ): RouteResult? {
+        if (!NumberOverlayManager.isShowing()) {
+            return null
+        }
+        val target = NumberOverlayManager.getTarget(number)
+            ?: return RouteResult.Handled("Number $number is not on screen.")
+
+        if (SafetyGuard.isSensitiveAction(target.label)) {
+            NumberOverlayManager.hideNumbers()
+            return RouteResult.Handled(
+                "Blocked automatic action on sensitive button ${target.label}. Please confirm or tap it manually."
+            )
+        }
+
+        val cx = target.rect.centerX().toFloat()
+        val cy = target.rect.centerY().toFloat()
+        val ok = service.executeAction { gestureBlock(cx, cy) }
+        NumberOverlayManager.hideNumbers()
+
+        return if (ok) {
+            service.invalidateUiCache()
+            val suffix = target.label.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+            RouteResult.Handled("$verb number $number$suffix.")
+        } else {
+            RouteResult.NotHandled
         }
     }
 
@@ -1302,6 +1417,36 @@ class LocalCommandRouter {
             return READ_ONLY_QUERY_REGEX.containsMatchIn(lower)
         }
 
+        /**
+         * Pure classifier for 0-API visual overlay and gesture commands.
+         */
+        fun parseOverlayOrGestureCommand(rawCommand: String): LocalOverlayOrGestureAction? {
+            val lower = normalizeCommandText(rawCommand)
+                .lowercase()
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (lower.isEmpty()) return null
+
+            if (lower in SHOW_NUMBERS_PHRASES) return LocalOverlayOrGestureAction.ShowNumbers
+            if (lower in HIDE_NUMBERS_PHRASES) return LocalOverlayOrGestureAction.HideNumbers
+            if (lower in ZOOM_IN_PHRASES) return LocalOverlayOrGestureAction.ZoomIn
+            if (lower in ZOOM_OUT_PHRASES) return LocalOverlayOrGestureAction.ZoomOut
+
+            LONG_PRESS_NUMBER_REGEX.matchEntire(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?.takeIf { it > 0 }
+                ?.let { return LocalOverlayOrGestureAction.LongPressNumber(it) }
+
+            DOUBLE_TAP_NUMBER_REGEX.matchEntire(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?.takeIf { it > 0 }
+                ?.let { return LocalOverlayOrGestureAction.DoubleTapNumber(it) }
+
+            TAP_NUMBER_REGEX.matchEntire(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?.takeIf { it > 0 }
+                ?.let { return LocalOverlayOrGestureAction.TapNumber(it) }
+
+            return null
+        }
+
         private val VAULT_QUERY_REGEX = Regex(
             "\\b(?:what\\s+did\\s+my\\s+(?:notes?|documents?|pdfs?)\\s+say|check\\s+my\\s+saved\\s+(?:document|doc|pdf|notes?)|in\\s+my\\s+(?:saved\\s+)?(?:pdf|document|doc|notes?)|from\\s+my\\s+(?:saved\\s+)?(?:pdf|document|vault|notes?)|document\\s+vault|my\\s+saved\\s+pdf)\\b",
             RegexOption.IGNORE_CASE
@@ -1400,6 +1545,32 @@ class LocalCommandRouter {
             "tab", "tabs", "popup", "pop-up", "dialog", "ad", "ads",
             "menu", "keyboard", "drawer", "chat", "message", "note",
             "window", "panel", "sheet", "search", "notification", "notifications"
+        )
+
+        private val SHOW_NUMBERS_PHRASES = setOf(
+            "show numbers",
+            "number items",
+            "show clickable items",
+            "show number overlay",
+            "show numbers overlay"
+        )
+        private val HIDE_NUMBERS_PHRASES = setOf(
+            "hide numbers",
+            "remove numbers",
+            "clear numbers",
+            "close numbers"
+        )
+        private val ZOOM_IN_PHRASES = setOf("zoom in", "pinch out")
+        private val ZOOM_OUT_PHRASES = setOf("zoom out", "pinch in")
+
+        private val TAP_NUMBER_REGEX = Regex(
+            "^(?:click|tap|open|select|number)\\s+(?:number\\s+)?(\\d+)$"
+        )
+        private val LONG_PRESS_NUMBER_REGEX = Regex(
+            "^(?:long\\s+press|long-press|hold|press\\s+and\\s+hold)\\s+(?:number\\s+)?(\\d+)$"
+        )
+        private val DOUBLE_TAP_NUMBER_REGEX = Regex(
+            "^(?:double\\s+tap|double\\s+click|double-tap|double-click)\\s+(?:number\\s+)?(\\d+)$"
         )
     }
 }

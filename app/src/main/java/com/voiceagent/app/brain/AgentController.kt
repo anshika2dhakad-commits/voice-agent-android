@@ -88,7 +88,7 @@ class AgentController(
     private data class PendingClick(
         val step: Int,
         val modelUsed: String,
-        val action: AgentAction.Click
+        val action: AgentAction
     )
 
     private data class PendingSkillClick(
@@ -250,8 +250,14 @@ class AgentController(
             }
 
             if (confirmedPending != null && isAffirmativeReply(trimmedReply)) {
-                confirmedNodeId = confirmedPending.action.id
-                val outcome = executeClickAction(
+                val targetId = when (val confirmedAction = confirmedPending.action) {
+                    is AgentAction.Click -> confirmedAction.id
+                    is AgentAction.LongPress -> confirmedAction.id
+                    is AgentAction.DoubleTap -> confirmedAction.id
+                    else -> null
+                }
+                confirmedNodeId = targetId
+                val outcome = handleAction(
                     step = confirmedPending.step,
                     modelUsed = confirmedPending.modelUsed,
                     action = confirmedPending.action,
@@ -1180,7 +1186,42 @@ class AgentController(
                 recordStep(step, modelUsed, "open_play_store(${action.appName}) — ${action.reason}", action.reason, success)
                 ActionExecutionOutcome(StepOutcome.SETTLE_OPEN, succeeded = success)
             }
-            is AgentAction.Click -> executeClickAction(step, modelUsed, action, service)
+            is AgentAction.Click -> executeTargetedGestureAction(
+                step = step,
+                modelUsed = modelUsed,
+                id = action.id,
+                label = action.label,
+                reason = action.reason,
+                actionName = "click",
+                pendingAction = action,
+                checkPlayStoreInstall = true,
+                recordSkillOnSuccess = true,
+                service = service
+            ) { targetId, targetLabel -> clickById(targetId, targetLabel) }
+            is AgentAction.LongPress -> executeTargetedGestureAction(
+                step = step,
+                modelUsed = modelUsed,
+                id = action.id,
+                label = action.label,
+                reason = action.reason,
+                actionName = "long_press",
+                pendingAction = action,
+                checkPlayStoreInstall = false,
+                recordSkillOnSuccess = false,
+                service = service
+            ) { targetId, targetLabel -> longPressById(targetId, targetLabel) }
+            is AgentAction.DoubleTap -> executeTargetedGestureAction(
+                step = step,
+                modelUsed = modelUsed,
+                id = action.id,
+                label = action.label,
+                reason = action.reason,
+                actionName = "double_tap",
+                pendingAction = action,
+                checkPlayStoreInstall = false,
+                recordSkillOnSuccess = false,
+                service = service
+            ) { targetId, targetLabel -> doubleTapById(targetId, targetLabel) }
             is AgentAction.Type -> {
                 val actionKey = "type#${action.id}"
                 if (actionKey in failedActionsForScreen) {
@@ -1234,6 +1275,30 @@ class AgentController(
                 recordStep(step, modelUsed, "swipe_right — ${action.reason}", action.reason, success)
                 ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
             }
+            is AgentAction.ZoomIn -> {
+                val success = service.executeAction { pinchZoom(zoomIn = true) }
+                if (success) service.invalidateUiCache() else failedStepsInTask++
+                recordStep(step, modelUsed, "zoom_in — ${action.reason}", action.reason, success)
+                ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
+            }
+            is AgentAction.ZoomOut -> {
+                val success = service.executeAction { pinchZoom(zoomIn = false) }
+                if (success) service.invalidateUiCache() else failedStepsInTask++
+                recordStep(step, modelUsed, "zoom_out — ${action.reason}", action.reason, success)
+                ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
+            }
+            is AgentAction.Drag -> {
+                val success = service.executeAction { drag(action.fromId, action.toId) }
+                if (success) service.invalidateUiCache() else failedStepsInTask++
+                recordStep(
+                    step,
+                    modelUsed,
+                    "drag(#${action.fromId} -> #${action.toId}) — ${action.reason}",
+                    action.reason,
+                    success
+                )
+                ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
+            }
             is AgentAction.GoBack -> {
                 val success = service.executeAction { pressBack() }
                 if (success) service.invalidateUiCache() else failedStepsInTask++
@@ -1249,25 +1314,32 @@ class AgentController(
         }
     }
 
-    private suspend fun executeClickAction(
+    private suspend fun executeTargetedGestureAction(
         step: Int,
         modelUsed: String,
-        action: AgentAction.Click,
-        service: AgentAccessibilityService
+        id: Int,
+        label: String,
+        reason: String,
+        actionName: String,
+        pendingAction: AgentAction,
+        checkPlayStoreInstall: Boolean,
+        recordSkillOnSuccess: Boolean,
+        service: AgentAccessibilityService,
+        executorBlock: com.voiceagent.app.accessibility.ActionExecutor.(Int, String) -> Boolean
     ): ActionExecutionOutcome {
-        val clickedLabel = try {
-            service.actionExecutor.getNodeLabel(action.id)
+        val nodeLabel = try {
+            service.actionExecutor.getNodeLabel(id)
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to inspect label for node ${action.id}", e)
+            Log.w(TAG, "Failed to inspect label for node $id", e)
             ""
         }
-        val effectiveLabel = action.label.ifBlank { clickedLabel }
+        val effectiveLabel = label.ifBlank { nodeLabel }
 
-        if ((SafetyGuard.isSensitiveAction(clickedLabel) || SafetyGuard.isSensitiveAction(action.label)) &&
-            confirmedNodeId != action.id
+        if ((SafetyGuard.isSensitiveAction(nodeLabel) || SafetyGuard.isSensitiveAction(label)) &&
+            confirmedNodeId != id
         ) {
-            val question = "Should I tap $effectiveLabel?"
-            pendingConfirmClick = PendingClick(step = step, modelUsed = modelUsed, action = action)
+            val question = "Should I $actionName $effectiveLabel?"
+            pendingConfirmClick = PendingClick(step = step, modelUsed = modelUsed, action = pendingAction)
             lastAskedQuestion = question
             val logLine = "Step $step/$MAX_STEPS [safety]: Sensitive action '$effectiveLabel' — asking confirmation."
             Log.i(TAG, logLine)
@@ -1285,32 +1357,33 @@ class AgentController(
             return ActionExecutionOutcome(StepOutcome.STOP, succeeded = false)
         }
 
-        if (confirmedNodeId == action.id) {
+        if (confirmedNodeId == id) {
             confirmedNodeId = null
         }
 
-        val inPlayStore = service.executeAction { isForegroundPackage(PLAY_STORE_PACKAGE) }
-        val isInstallClick = inPlayStore && effectiveLabel.equals("install", ignoreCase = true)
+        val isInstallClick = checkPlayStoreInstall &&
+            service.executeAction { isForegroundPackage(PLAY_STORE_PACKAGE) } &&
+            effectiveLabel.equals("install", ignoreCase = true)
 
-        val actionKey = "click#${action.id}"
+        val actionKey = "$actionName#$id"
         if (actionKey in failedActionsForScreen) {
             failedStepsInTask++
-            val strictFail = "Action click(#${action.id}) FAILED. Do NOT repeat it; choose a different node, scroll, or use Search."
-            recordStep(step, modelUsed, strictFail, action.reason, success = false)
+            val strictFail = "Action $actionName(#$id) FAILED. Do NOT repeat it; choose a different node, scroll, or use Search."
+            recordStep(step, modelUsed, strictFail, reason, success = false)
             return ActionExecutionOutcome(StepOutcome.NO_DELAY, succeeded = false)
         }
 
-        val success = service.executeAction { clickById(action.id, action.label) }
+        val success = service.executeAction { executorBlock(id, label) }
         if (success) {
             service.invalidateUiCache()
             recordStep(
                 step,
                 modelUsed,
-                "click(#${action.id}, \"$effectiveLabel\") — ${action.reason}",
-                action.reason,
+                "$actionName(#$id, \"$effectiveLabel\") — $reason",
+                reason,
                 true
             )
-            if (!isInstallClick && effectiveLabel.isNotBlank()) {
+            if (recordSkillOnSuccess && !isInstallClick && effectiveLabel.isNotBlank()) {
                 recordedSkillSteps.add(SkillStep(SkillCache.ACTION_CLICK_LABEL, effectiveLabel, ""))
             }
         } else {
@@ -1320,9 +1393,9 @@ class AgentController(
             val strictFail = if (failDetail.isNotEmpty()) {
                 failDetail
             } else {
-                "Action click(#${action.id}) FAILED. Do NOT repeat it; choose a different node, scroll, or use Search."
+                "Action $actionName(#$id) FAILED. Do NOT repeat it; choose a different node, scroll, or use Search."
             }
-            recordStep(step, modelUsed, strictFail, action.reason, false)
+            recordStep(step, modelUsed, strictFail, reason, false)
         }
         return if (success && isInstallClick) {
             ActionExecutionOutcome(watchPlayStoreInstall(), succeeded = true)

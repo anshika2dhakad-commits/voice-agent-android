@@ -10,10 +10,15 @@ sealed class AgentAction {
     data class OpenApp(val appName: String, val reason: String) : AgentAction()
     data class OpenPlayStore(val appName: String, val reason: String) : AgentAction()
     data class Click(val id: Int, val label: String = "", val reason: String) : AgentAction()
+    data class LongPress(val id: Int, val label: String = "", val reason: String) : AgentAction()
+    data class DoubleTap(val id: Int, val label: String = "", val reason: String) : AgentAction()
     data class Type(val id: Int, val text: String, val reason: String) : AgentAction()
     data class Scroll(val direction: String, val reason: String) : AgentAction()
     data class SwipeLeft(val reason: String) : AgentAction()
     data class SwipeRight(val reason: String) : AgentAction()
+    data class ZoomIn(val reason: String) : AgentAction()
+    data class ZoomOut(val reason: String) : AgentAction()
+    data class Drag(val fromId: Int, val toId: Int, val reason: String) : AgentAction()
     data class GoBack(val reason: String) : AgentAction()
     data class GoHome(val reason: String) : AgentAction()
     data class Wait(val seconds: Int, val reason: String) : AgentAction()
@@ -44,10 +49,15 @@ object AgentPrompts {
         - {"action": "open_app", "app_name": "Khatabook", "reason": "Opening app"}
         - {"action": "open_play_store", "app_name": "Khatabook", "reason": "Opening Play Store"}
         - {"action": "click", "id": 4, "label": "Rahul", "reason": "Selecting Rahul"}
+        - {"action": "long_press", "id": 4, "label": "Khatabook", "reason": "Opening long-press menu"}
+        - {"action": "double_tap", "id": 5, "label": "Photo", "reason": "Double-tapping photo or post"}
         - {"action": "type", "id": 7, "text": "500", "reason": "Entering amount"}
         - {"action": "scroll", "direction": "down", "reason": "Looking for item"}
         - {"action": "swipe_left", "reason": "Swiping to next photo or page"}
         - {"action": "swipe_right", "reason": "Swiping to previous photo or page"}
+        - {"action": "zoom_in", "reason": "Zooming in on screen center"}
+        - {"action": "zoom_out", "reason": "Zooming out on screen center"}
+        - {"action": "drag", "from_id": 4, "to_id": 9, "reason": "Dragging element onto target"}
         - {"action": "go_back", "reason": "Navigating back one screen"}
         - {"action": "go_home", "reason": "Exiting app to device home screen"}
         - {"action": "wait", "seconds": 5, "reason": "Waiting for load"}
@@ -58,7 +68,8 @@ object AgentPrompts {
         - Output ONLY raw JSON. No markdown, no code fences, no extra prose.
         - Only use element "id" numbers visible in the Current Screen list.
         - Batching rule: Only put multiple actions in "actions" if ALL targets are already visible on the CURRENT screen (e.g., `type` + `click`). Any click that opens a new screen, popup, or share sheet MUST be the last action in the batch.
-        - Use a SINGLE-item "actions" array for `open_app`, `open_play_store`, `scroll`, `swipe_left`, `swipe_right`, `go_back`, `go_home`, `wait`, `ask_user`, or `done` (since the screen will change or stop).
+        - Use a SINGLE-item "actions" array for `open_app`, `open_play_store`, `long_press`, `double_tap`, `scroll`, `swipe_left`, `swipe_right`, `zoom_in`, `zoom_out`, `drag`, `go_back`, `go_home`, `wait`, `ask_user`, or `done` (since the screen will change or stop).
+        - Use `long_press` when uninstalling apps from the home screen, selecting multiple photos, or opening long-press menus.
         - Use `go_home` whenever the user wants to close/exit an app or return to the phone's home screen—do NOT click an in-app back button or return `done` while still inside an app.
         - Use `go_back` to press the Android system Back button.
         - Use `open_app` if the target app is not on screen. If `open_app` fails because it is not installed, do NOT guess alternate names more than once—immediately use `ask_user` to ask whether to install from Play Store.
@@ -166,19 +177,14 @@ object AgentPrompts {
             "open_play_store" -> parseNamedAction(json, "Opening Play Store for") { name, reason ->
                 AgentAction.OpenPlayStore(appName = name, reason = reason)
             }
-            "click" -> {
-                val id = json.optInt("id", -1)
-                if (id <= 0) {
-                    Log.e(TAG, "parseSingleActionObject: click missing valid id: $json")
-                    null
-                } else {
-                    val label = json.optString("label").trim()
-                    AgentAction.Click(
-                        id = id,
-                        label = label,
-                        reason = json.optString("reason", "Clicking element $id")
-                    )
-                }
+            "click" -> parseTargetedAction(json, "click", "Clicking element") { id, label, reason ->
+                AgentAction.Click(id = id, label = label, reason = reason)
+            }
+            "long_press" -> parseTargetedAction(json, "long_press", "Long-pressing element") { id, label, reason ->
+                AgentAction.LongPress(id = id, label = label, reason = reason)
+            }
+            "double_tap" -> parseTargetedAction(json, "double_tap", "Double-tapping element") { id, label, reason ->
+                AgentAction.DoubleTap(id = id, label = label, reason = reason)
             }
             "type" -> {
                 val id = json.optInt("id", -1)
@@ -206,6 +212,26 @@ object AgentPrompts {
             "swipe_right" -> AgentAction.SwipeRight(
                 reason = json.optString("reason", "Swiping right")
             )
+            "zoom_in" -> AgentAction.ZoomIn(
+                reason = json.optString("reason", "Zooming in")
+            )
+            "zoom_out" -> AgentAction.ZoomOut(
+                reason = json.optString("reason", "Zooming out")
+            )
+            "drag" -> {
+                val fromId = json.optInt("from_id", -1)
+                val toId = json.optInt("to_id", -1)
+                if (fromId <= 0 || toId <= 0) {
+                    Log.e(TAG, "parseSingleActionObject: drag missing valid from_id/to_id: $json")
+                    null
+                } else {
+                    AgentAction.Drag(
+                        fromId = fromId,
+                        toId = toId,
+                        reason = json.optString("reason", "Dragging #$fromId to #$toId")
+                    )
+                }
+            }
             "go_back" -> AgentAction.GoBack(
                 reason = json.optString("reason", "Going back")
             )
@@ -235,6 +261,22 @@ object AgentPrompts {
                 null
             }
         }
+    }
+
+    private inline fun parseTargetedAction(
+        json: JSONObject,
+        actionName: String,
+        defaultVerb: String,
+        factory: (id: Int, label: String, reason: String) -> AgentAction
+    ): AgentAction? {
+        val id = json.optInt("id", -1)
+        if (id <= 0) {
+            Log.e(TAG, "parseSingleActionObject: $actionName missing valid id: $json")
+            return null
+        }
+        val label = json.optString("label").trim()
+        val reason = json.optString("reason", "$defaultVerb $id")
+        return factory(id, label, reason)
     }
 
     private inline fun parseNamedAction(
