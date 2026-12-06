@@ -54,6 +54,7 @@ data class AgentUiState(
  */
 class AgentController(
     private val geminiClient: GeminiClient = GeminiClient(),
+    private val groqClient: GroqClient = GroqClient(),
     private val localRouter: LocalCommandRouter = LocalCommandRouter()
 ) {
 
@@ -68,6 +69,7 @@ class AgentController(
     private val recordedSkillSteps = mutableListOf<SkillStep>()
 
     private var currentApiKey: String = ""
+    private var currentGroqApiKey: String = ""
     private var currentGoal: String = ""
     private var originalGoalForLearning: String = ""
     private var lastAskedQuestion: String = ""
@@ -97,11 +99,21 @@ class AgentController(
         val succeeded: Boolean
     )
 
+    private sealed class BrainTurnResult {
+        data class Success(
+            val rawJson: String,
+            val providerLabel: String
+        ) : BrainTurnResult()
+
+        data class Error(val message: String) : BrainTurnResult()
+    }
+
     /**
-     * Starts a fresh Observe -> Think -> Act loop for [goal] using [apiKey].
+     * Starts a fresh Observe -> Think -> Act loop for [goal] using [groqApiKey] (primary) and [apiKey] (Gemini fallback).
      */
-    fun start(apiKey: String, goal: String) {
+    fun start(apiKey: String, goal: String, groqApiKey: String = "") {
         val trimmedKey = apiKey.trim()
+        val trimmedGroqKey = groqApiKey.trim()
         val trimmedGoal = goal.trim()
 
         if (trimmedGoal.isEmpty()) {
@@ -116,6 +128,7 @@ class AgentController(
         activeJob?.cancel()
         resetTaskState()
         currentApiKey = trimmedKey
+        currentGroqApiKey = trimmedGroqKey
         currentGoal = trimmedGoal
         originalGoalForLearning = trimmedGoal
 
@@ -247,8 +260,8 @@ class AgentController(
             }
 
             if (isActive) {
-                if (currentApiKey.isEmpty()) {
-                    finishWithError("Enter and save your Gemini API key first.")
+                if (!hasAnyApiKey()) {
+                    finishWithError("Enter a Groq or Gemini API key first.")
                     return@launch
                 }
                 runLoop(apiKey = currentApiKey, goal = currentGoal)
@@ -390,8 +403,8 @@ class AgentController(
                     recordedSkillSteps.add(SkillStep(SkillCache.ACTION_OPEN_APP, openedName, ""))
                 }
                 appendLog(line)
-                if (apiKey.isEmpty()) {
-                    finishWithError("Enter and save your Gemini API key first.")
+                if (!hasAnyApiKey()) {
+                    finishWithError("Enter a Groq or Gemini API key first.")
                     return
                 }
                 _events.tryEmit(AgentEvent.Speak(preExecResult.completedAction.removeSuffix(" locally")))
@@ -399,8 +412,8 @@ class AgentController(
                 runLoop(apiKey = apiKey, goal = preExecResult.remainingGoal)
             }
             RouteResult.NotHandled -> {
-                if (apiKey.isEmpty()) {
-                    finishWithError("Enter and save your Gemini API key first.")
+                if (!hasAnyApiKey()) {
+                    finishWithError("Enter a Groq or Gemini API key first.")
                     return
                 }
                 runLoop(apiKey = apiKey, goal = resolvedGoal)
@@ -565,8 +578,8 @@ class AgentController(
         Log.w(TAG, line)
         stepHistory.add("Skill replay could not complete '$failedStep'; continue from current screen.")
         appendLog(line)
-        if (apiKey.isEmpty()) {
-            finishWithError("Skill step '$failedStep' failed and Gemini API key is empty.")
+        if (!hasAnyApiKey()) {
+            finishWithError("Skill step '$failedStep' failed and no API key is configured.")
             return
         }
         currentGoal = resolvedGoal
@@ -594,7 +607,7 @@ class AgentController(
                 val step = stepsExecutedInTask
 
                 updateStatus("Step $step/$MAX_STEPS: Reading screen...", "Reading screen...")
-                val compactScreen = service.captureCompactScreen()
+                val compactScreen = service.getFastScreenSnapshot()
 
                 if (service.isBlockedScreen()) {
                     stopForSafetyNotice(PRIVACY_PAUSE_MESSAGE, "Paused for privacy")
@@ -637,30 +650,29 @@ class AgentController(
                 )
 
                 updateStatus("Step $step/$MAX_STEPS: Thinking...", "Thinking...")
-                val result = geminiClient.generateAction(
-                    apiKey = apiKey,
-                    systemPrompt = AgentPrompts.SYSTEM_PROMPT,
+                val brainResult = requestNextBrainTurn(
+                    geminiApiKey = apiKey,
                     userPrompt = userPrompt,
-                    models = modelsToUse
+                    geminiModels = modelsToUse
                 )
 
                 if (!isActive) break
 
-                when (result) {
-                    is GeminiResult.Error -> {
-                        finishWithError(result.message)
+                when (brainResult) {
+                    is BrainTurnResult.Error -> {
+                        finishWithError(brainResult.message)
                         return
                     }
-                    is GeminiResult.Success -> {
-                        val actions = AgentPrompts.parseActions(result.rawJson)
+                    is BrainTurnResult.Success -> {
+                        val actions = AgentPrompts.parseActions(brainResult.rawJson)
                         if (actions.isEmpty()) {
-                            finishWithError("[${result.modelUsed}] Invalid JSON actions returned.")
+                            finishWithError("[${brainResult.providerLabel}] Invalid JSON actions returned.")
                             return
                         }
 
                         val batchFlow = executeActionBatch(
                             step = step,
-                            modelUsed = result.modelUsed,
+                            modelUsed = brainResult.providerLabel,
                             actions = actions,
                             service = service
                         )
@@ -702,6 +714,53 @@ class AgentController(
             if (_uiState.value.isRunning) {
                 _uiState.update { it.copy(isRunning = false) }
             }
+        }
+    }
+
+    private fun hasAnyApiKey(): Boolean =
+        currentGroqApiKey.isNotEmpty() || currentApiKey.isNotEmpty()
+
+    private suspend fun requestNextBrainTurn(
+        geminiApiKey: String,
+        userPrompt: String,
+        geminiModels: List<String>
+    ): BrainTurnResult {
+        if (currentGroqApiKey.isNotEmpty()) {
+            when (val groqResult = groqClient.generateAction(
+                apiKey = currentGroqApiKey,
+                systemPrompt = AgentPrompts.SYSTEM_PROMPT,
+                userPrompt = userPrompt
+            )) {
+                is GroqResult.Success -> {
+                    return BrainTurnResult.Success(
+                        rawJson = groqResult.rawJson,
+                        providerLabel = "groq/${groqResult.modelUsed}, ${groqResult.latencyMs}ms"
+                    )
+                }
+                is GroqResult.Failure -> {
+                    Log.w(TAG, "Groq failed (${groqResult.message}); falling back to Gemini.")
+                    if (geminiApiKey.isEmpty()) {
+                        return BrainTurnResult.Error("Groq failed (${groqResult.message}) and no Gemini API key is set.")
+                    }
+                }
+            }
+        }
+
+        val geminiStartMs = SystemClock.elapsedRealtime()
+        return when (val geminiResult = geminiClient.generateAction(
+            apiKey = geminiApiKey,
+            systemPrompt = AgentPrompts.SYSTEM_PROMPT,
+            userPrompt = userPrompt,
+            models = geminiModels
+        )) {
+            is GeminiResult.Success -> {
+                val latencyMs = SystemClock.elapsedRealtime() - geminiStartMs
+                BrainTurnResult.Success(
+                    rawJson = geminiResult.rawJson,
+                    providerLabel = "gemini/${geminiResult.modelUsed}, ${latencyMs}ms"
+                )
+            }
+            is GeminiResult.Error -> BrainTurnResult.Error(geminiResult.message)
         }
     }
 

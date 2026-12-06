@@ -33,6 +33,7 @@ class UiTreeParser {
      * Parses [rootNode] into a compact JSON string (capped at 60 relevant nodes)
      * and updates the in-memory ID-to-node map.
      */
+    @Synchronized
     fun parse(rootNode: AccessibilityNodeInfo?): String {
         val selected = collectSelectedCandidates(rootNode, maxNodes = MAX_JSON_NODES)
         if (selected.isEmpty()) {
@@ -50,6 +51,7 @@ class UiTreeParser {
      * Parses [rootNode] into ultra-compact lines (`id|type|text|desc`), capped at 50 nodes
      * and 60 chars per field for minimum Gemini latency.
      */
+    @Synchronized
     fun parseCompact(rootNode: AccessibilityNodeInfo?): String {
         val selected = collectSelectedCandidates(rootNode, maxNodes = MAX_COMPACT_NODES)
         if (selected.isEmpty()) {
@@ -64,11 +66,13 @@ class UiTreeParser {
     /**
      * Returns the cached [AccessibilityNodeInfo] for [id], or null if not found.
      */
+    @Synchronized
     fun getNode(id: Int): AccessibilityNodeInfo? = nodeMap[id]
 
     /**
      * Clears and safely recycles cached node references before a new screen capture.
      */
+    @Synchronized
     fun clear() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             nodeMap.values.forEach { node -> recycleSafely(node) }

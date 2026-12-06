@@ -2,6 +2,8 @@ package com.voiceagent.app.voice
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -10,24 +12,41 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
 
 /**
- * Coordinates Android native SpeechRecognizer (en-IN) and TextToSpeech with strict
- * main-thread affinity and self-hearing prevention.
+ * Human-readable metadata for an available [TextToSpeech] voice.
+ */
+data class VoiceOption(
+    val name: String,
+    val label: String,
+    val localeTag: String,
+    val isNetworkRequired: Boolean
+)
+
+/**
+ * Coordinates Android native SpeechRecognizer (en-IN) and TextToSpeech with Google TTS preference,
+ * selectable Indian/international voices, main-thread affinity, and self-hearing prevention.
  */
 class VoiceManager(context: Context) {
 
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val _availableVoices = MutableStateFlow<List<VoiceOption>>(emptyList())
+    val availableVoices: StateFlow<List<VoiceOption>> = _availableVoices.asStateFlow()
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var textToSpeech: TextToSpeech? = null
@@ -42,16 +61,25 @@ class VoiceManager(context: Context) {
     private val utteranceCallbacks = mutableMapOf<String, () -> Unit>()
 
     init {
-        initTextToSpeech()
+        initTextToSpeech(preferGoogleEngine = true)
     }
 
-    private fun initTextToSpeech() {
+    private fun initTextToSpeech(preferGoogleEngine: Boolean) {
         try {
-            textToSpeech = TextToSpeech(appContext) { status ->
+            val listener = TextToSpeech.OnInitListener { status ->
                 mainHandler.post {
                     if (isDestroyed) return@post
                     if (status == TextToSpeech.SUCCESS) {
                         configureTtsEngine()
+                    } else if (preferGoogleEngine) {
+                        Log.w(TAG, "Google TTS init failed (status=$status); falling back to default engine")
+                        try {
+                            textToSpeech?.shutdown()
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Cleanup of failed Google TTS skipped: ${e.message}")
+                        }
+                        textToSpeech = null
+                        initTextToSpeech(preferGoogleEngine = false)
                     } else {
                         Log.e(TAG, "TextToSpeech init failed with status=$status")
                         isTtsReady = false
@@ -62,8 +90,17 @@ class VoiceManager(context: Context) {
                     }
                 }
             }
+
+            textToSpeech = if (preferGoogleEngine) {
+                TextToSpeech(appContext, listener, GOOGLE_TTS_ENGINE)
+            } else {
+                TextToSpeech(appContext, listener)
+            }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to create TextToSpeech", e)
+            Log.e(TAG, "Failed to create TextToSpeech (preferGoogle=$preferGoogleEngine)", e)
+            if (preferGoogleEngine) {
+                initTextToSpeech(preferGoogleEngine = false)
+            }
         }
     }
 
@@ -96,6 +133,9 @@ class VoiceManager(context: Context) {
             })
 
             isTtsReady = true
+            refreshAvailableVoicesInternal()
+            applySavedVoiceInternal()
+
             val queuedText = pendingSpeakText
             val queuedDone = pendingSpeakOnDone
             pendingSpeakText = null
@@ -105,6 +145,217 @@ class VoiceManager(context: Context) {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to configure TextToSpeech", e)
+        }
+    }
+
+    /**
+     * Queries available TTS voices grouped with Indian English & Hindi first, then US/UK/AU English.
+     */
+    fun getAvailableVoices(): List<VoiceOption> {
+        val list = refreshAvailableVoicesInternal()
+        return list
+    }
+
+    /**
+     * Persists [voiceName] in SharedPreferences and applies it immediately to [TextToSpeech].
+     */
+    fun setVoiceByName(voiceName: String) {
+        val cleanName = voiceName.trim()
+        if (cleanName.isEmpty()) return
+
+        saveVoiceName(cleanName)
+        mainScope.launch {
+            if (!isDestroyed) {
+                applyVoiceInternal(cleanName)
+            }
+        }
+    }
+
+    /**
+     * Applies [voiceName] and speaks a short sample line so the user can audition it live.
+     */
+    fun previewVoice(voiceName: String) {
+        val cleanName = voiceName.trim()
+        if (cleanName.isNotEmpty()) {
+            saveVoiceName(cleanName)
+        }
+        mainScope.launch {
+            if (isDestroyed) return@launch
+            if (cleanName.isNotEmpty()) {
+                applyVoiceInternal(cleanName)
+            }
+            speakInternal(PREVIEW_PHRASE, onDone = null)
+        }
+    }
+
+    /**
+     * Re-applies the saved voice from SharedPreferences (used when settings change in another screen).
+     */
+    fun reloadSavedVoice() {
+        mainScope.launch {
+            if (!isDestroyed) {
+                applySavedVoiceInternal()
+            }
+        }
+    }
+
+    private fun refreshAvailableVoicesInternal(): List<VoiceOption> {
+        val tts = textToSpeech ?: return emptyList()
+        return try {
+            val rawVoices = tts.voices?.toList().orEmpty()
+            val online = isDeviceOnline(appContext)
+            val filtered = rawVoices.filter { voice ->
+                val rank = localePriority(voice.locale)
+                rank <= MAX_PREFERRED_PRIORITY && (online || !voice.isNetworkConnectionRequired)
+            }.ifEmpty {
+                rawVoices.filter { voice ->
+                    voice.locale.language.equals("en", ignoreCase = true) &&
+                        (online || !voice.isNetworkConnectionRequired)
+                }
+            }
+
+            val sorted = filtered.sortedWith(
+                compareBy<Voice>(
+                    { localePriority(it.locale) },
+                    { it.isNetworkConnectionRequired },
+                    { it.name }
+                )
+            )
+
+            val counters = mutableMapOf<String, Int>()
+            val options = sorted.map { voice ->
+                val baseTitle = localeBaseLabel(voice.locale)
+                val index = (counters[baseTitle] ?: 0) + 1
+                counters[baseTitle] = index
+
+                val genderHint = detectGenderHint(voice)
+                val suffixParts = mutableListOf("Voice $index")
+                if (genderHint != null) {
+                    suffixParts.add(genderHint)
+                }
+                val networkSuffix = if (voice.isNetworkConnectionRequired) " [Online]" else ""
+                val label = "$baseTitle (${suffixParts.joinToString(", ")})$networkSuffix"
+
+                VoiceOption(
+                    name = voice.name,
+                    label = label,
+                    localeTag = voice.locale.toLanguageTag(),
+                    isNetworkRequired = voice.isNetworkConnectionRequired
+                )
+            }
+
+            _availableVoices.value = options
+            options
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to query TTS voices", e)
+            emptyList()
+        }
+    }
+
+    private fun applySavedVoiceInternal() {
+        val savedName = getSavedVoiceName(appContext)
+        if (savedName.isNotEmpty() && applyVoiceInternal(savedName)) {
+            return
+        }
+
+        // Default to the best available local Indian English voice if none saved yet
+        val tts = textToSpeech ?: return
+        try {
+            val bestEnIn = tts.voices
+                ?.firstOrNull { voice ->
+                    voice.locale.language.equals("en", ignoreCase = true) &&
+                        voice.locale.country.equals("IN", ignoreCase = true) &&
+                        !voice.isNetworkConnectionRequired
+                }
+            if (bestEnIn != null) {
+                tts.voice = bestEnIn
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Default en-IN voice selection skipped: ${e.message}")
+        }
+    }
+
+    private fun applyVoiceInternal(voiceName: String): Boolean {
+        val tts = textToSpeech ?: return false
+        return try {
+            val match = tts.voices?.firstOrNull { it.name == voiceName } ?: return false
+            tts.voice = match
+            tts.language = match.locale
+            Log.d(TAG, "Applied TTS voice: ${match.name} (${match.locale.toLanguageTag()})")
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to apply TTS voice '$voiceName'", e)
+            false
+        }
+    }
+
+    private fun localePriority(locale: Locale?): Int {
+        if (locale == null) return 99
+        val lang = locale.language.lowercase()
+        val country = locale.country.uppercase()
+        return when {
+            lang == "en" && country == "IN" -> 0
+            lang == "hi" && country == "IN" -> 1
+            lang == "en" && country == "US" -> 2
+            lang == "en" && country == "GB" -> 3
+            lang == "en" && country == "AU" -> 4
+            lang == "en" -> 5
+            else -> 99
+        }
+    }
+
+    private fun localeBaseLabel(locale: Locale?): String {
+        if (locale == null) return "English"
+        val lang = locale.language.lowercase()
+        val country = locale.country.uppercase()
+        return when {
+            lang == "en" && country == "IN" -> "Indian English"
+            lang == "hi" && country == "IN" -> "Hindi"
+            lang == "en" && country == "US" -> "US English"
+            lang == "en" && country == "GB" -> "UK English"
+            lang == "en" && country == "AU" -> "Australian English"
+            else -> locale.displayName.ifBlank { locale.toLanguageTag() }
+        }
+    }
+
+    private fun detectGenderHint(voice: Voice): String? {
+        val combined = buildString {
+            append(voice.name.lowercase())
+            append(' ')
+            voice.features?.forEach { feature ->
+                append(feature.lowercase())
+                append(' ')
+            }
+        }
+        return when {
+            combined.contains("female") -> "Female"
+            combined.contains("male") -> "Male"
+            else -> null
+        }
+    }
+
+    private fun isDeviceOnline(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        } catch (e: Exception) {
+            Log.w(TAG, "Connectivity check skipped: ${e.message}")
+            true
+        }
+    }
+
+    private fun saveVoiceName(voiceName: String) {
+        try {
+            appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_SELECTED_VOICE, voiceName)
+                .apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to save selected voice", e)
         }
     }
 
@@ -336,5 +587,23 @@ class VoiceManager(context: Context) {
     companion object {
         private const val TAG = "VoiceAgent"
         private const val LOCALE_EN_IN = "en-IN"
+        private const val GOOGLE_TTS_ENGINE = "com.google.android.tts"
+        private const val MAX_PREFERRED_PRIORITY = 4
+        private const val PREVIEW_PHRASE = "Hello, I am your personal voice assistant."
+        private const val PREFS_NAME = "voice_agent_prefs"
+        private const val KEY_SELECTED_VOICE = "selected_voice_name"
+
+        fun getSavedVoiceName(context: Context): String {
+            return try {
+                context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(KEY_SELECTED_VOICE, "")
+                    .orEmpty()
+                    .trim()
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to read saved voice name", e)
+                ""
+            }
+        }
     }
 }

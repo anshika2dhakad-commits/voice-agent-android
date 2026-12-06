@@ -16,6 +16,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,8 +26,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -65,6 +67,7 @@ import com.voiceagent.app.memory.PersonalMemory
 import com.voiceagent.app.memory.RoutineManager
 import com.voiceagent.app.memory.SkillCache
 import com.voiceagent.app.voice.FloatingOverlayService
+import com.voiceagent.app.voice.VoiceManager
 import com.voiceagent.app.voice.WakeModelState
 import com.voiceagent.app.voice.WakeWordManager
 import kotlinx.coroutines.Dispatchers
@@ -110,6 +113,11 @@ private fun VoiceAgentScreen(agentController: AgentController) {
 
     var apiKey by remember { mutableStateOf(prefs.getString(KEY_API_KEY, "").orEmpty()) }
     var showApiKey by remember { mutableStateOf(false) }
+    var groqApiKey by remember { mutableStateOf(prefs.getString(KEY_GROQ_API_KEY, "").orEmpty()) }
+    var showGroqKey by remember { mutableStateOf(false) }
+    var showFloatingIcon by remember {
+        mutableStateOf(prefs.getBoolean(KEY_SHOW_FLOATING_ICON, true))
+    }
     var customWakeWord by remember {
         mutableStateOf(
             prefs.getString(KEY_CUSTOM_WAKE_WORD, DEFAULT_WAKE_WORD).orEmpty()
@@ -119,15 +127,25 @@ private fun VoiceAgentScreen(agentController: AgentController) {
     var wakeWordEnabled by remember {
         mutableStateOf(prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false))
     }
+    var selectedVoiceName by remember { mutableStateOf(VoiceManager.getSavedVoiceName(context)) }
+    var voiceMenuExpanded by remember { mutableStateOf(false) }
     var commandText by remember { mutableStateOf("") }
     var replyText by remember { mutableStateOf("") }
 
     var isParsing by remember { mutableStateOf(false) }
     var parseStatus by remember { mutableStateOf("") }
 
+    val voiceManager = remember(context) { VoiceManager(context) }
+    DisposableEffect(voiceManager) {
+        onDispose {
+            voiceManager.destroy()
+        }
+    }
+
     val agentState by agentController.uiState.collectAsStateWithLifecycle()
     val isOverlayRunning by FloatingOverlayService.isRunning.collectAsStateWithLifecycle()
     val wakeModelState by WakeWordManager.modelState.collectAsStateWithLifecycle()
+    val availableVoices by voiceManager.availableVoices.collectAsStateWithLifecycle()
     val isModelReadyOnDisk = remember(wakeModelState) { WakeWordManager.isModelReady(context) }
 
     val learnedSkills by SkillCache.skillsFlow.collectAsStateWithLifecycle()
@@ -193,7 +211,7 @@ private fun VoiceAgentScreen(agentController: AgentController) {
 
     val allPermissionsGranted = isAccessibilityEnabled &&
         hasMicPermission &&
-        hasOverlayPermission &&
+        (!showFloatingIcon || hasOverlayPermission) &&
         hasNotificationPermission
 
     Column(
@@ -269,6 +287,102 @@ private fun VoiceAgentScreen(agentController: AgentController) {
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(text = if (isOverlayRunning) "Stop Assistant" else "Start Assistant")
+        }
+
+        HorizontalDivider()
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Show Floating Mic Icon",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = if (showFloatingIcon) {
+                        "Floating mic bubble visible over other apps"
+                    } else {
+                        "Bubble hidden — wake word keeps working in background"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = showFloatingIcon,
+                onCheckedChange = { checked ->
+                    showFloatingIcon = checked
+                    FloatingOverlayService.setFloatingIconVisible(context, checked)
+                }
+            )
+        }
+
+        val selectedVoiceOption = availableVoices.firstOrNull { it.name == selectedVoiceName }
+            ?: availableVoices.firstOrNull()
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "Assistant Voice",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(modifier = Modifier.weight(1f)) {
+                    OutlinedButton(
+                        onClick = {
+                            if (availableVoices.isEmpty()) {
+                                voiceManager.getAvailableVoices()
+                            }
+                            voiceMenuExpanded = true
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = selectedVoiceOption?.label ?: "Default System Voice",
+                            maxLines = 1
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = voiceMenuExpanded,
+                        onDismissRequest = { voiceMenuExpanded = false }
+                    ) {
+                        if (availableVoices.isEmpty()) {
+                            DropdownMenuItem(
+                                text = { Text("No extra TTS voices found") },
+                                onClick = { voiceMenuExpanded = false }
+                            )
+                        } else {
+                            availableVoices.forEach { option ->
+                                DropdownMenuItem(
+                                    text = { Text(option.label) },
+                                    onClick = {
+                                        voiceMenuExpanded = false
+                                        selectedVoiceName = option.name
+                                        voiceManager.setVoiceByName(option.name)
+                                        FloatingOverlayService.refreshVoice(context)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+                Button(
+                    onClick = {
+                        val nameToPreview = selectedVoiceOption?.name ?: selectedVoiceName
+                        voiceManager.previewVoice(nameToPreview)
+                        FloatingOverlayService.refreshVoice(context)
+                    }
+                ) {
+                    Text(text = "Preview")
+                }
+            }
         }
 
         HorizontalDivider()
@@ -354,6 +468,52 @@ private fun VoiceAgentScreen(agentController: AgentController) {
 
         HorizontalDivider()
 
+        val activeBrainLabel = when {
+            groqApiKey.isNotBlank() && apiKey.isNotBlank() ->
+                "Active Brain: Groq LPU (Primary) → Gemini (Fallback)"
+            groqApiKey.isNotBlank() ->
+                "Active Brain: Groq LPU (Primary)"
+            apiKey.isNotBlank() ->
+                "Active Brain: Gemini (Primary)"
+            else ->
+                "Active Brain: Offline Local & Skills Only"
+        }
+        Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = activeBrainLabel,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+            )
+        }
+
+        OutlinedTextField(
+            value = groqApiKey,
+            onValueChange = { updated ->
+                groqApiKey = updated
+                prefs.edit().putString(KEY_GROQ_API_KEY, updated.trim()).apply()
+            },
+            label = { Text("Groq API Key (Ultra-Fast Primary)") },
+            placeholder = { Text("Optional: gsk_...") },
+            singleLine = true,
+            visualTransformation = if (showGroqKey) {
+                VisualTransformation.None
+            } else {
+                PasswordVisualTransformation()
+            },
+            trailingIcon = {
+                TextButton(onClick = { showGroqKey = !showGroqKey }) {
+                    Text(text = if (showGroqKey) "Hide" else "Show")
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
+
         OutlinedTextField(
             value = apiKey,
             onValueChange = { updated ->
@@ -391,7 +551,13 @@ private fun VoiceAgentScreen(agentController: AgentController) {
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Button(
-                onClick = { agentController.start(apiKey = apiKey, goal = commandText) },
+                onClick = {
+                    agentController.start(
+                        apiKey = apiKey,
+                        goal = commandText,
+                        groqApiKey = groqApiKey
+                    )
+                },
                 enabled = !agentState.isRunning,
                 modifier = Modifier.weight(1f)
             ) {
@@ -892,6 +1058,8 @@ private fun isAccessibilityServiceEnabled(context: Context): Boolean {
 private const val TAG = "VoiceAgent"
 private const val PREFS_NAME = "voice_agent_prefs"
 private const val KEY_API_KEY = "gemini_api_key"
+private const val KEY_GROQ_API_KEY = "groq_api_key"
+private const val KEY_SHOW_FLOATING_ICON = "show_floating_icon"
 private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
 private const val KEY_CUSTOM_WAKE_WORD = "custom_wake_word"
 private const val DEFAULT_WAKE_WORD = "hey nova"

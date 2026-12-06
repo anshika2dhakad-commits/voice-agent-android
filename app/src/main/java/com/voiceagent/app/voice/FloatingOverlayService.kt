@@ -85,7 +85,9 @@ class FloatingOverlayService : Service() {
 
         voiceManager = VoiceManager(this)
         wakeWordManager = WakeWordManager(this)
-        setupOverlayWindow()
+        if (isFloatingIconVisible()) {
+            setupOverlayWindow()
+        }
         observeAgentController()
         syncWakeWordState()
     }
@@ -99,6 +101,12 @@ class FloatingOverlayService : Service() {
             }
             ACTION_REFRESH_WAKE_WORD -> {
                 syncWakeWordState()
+            }
+            ACTION_REFRESH_OVERLAY_VISIBILITY -> {
+                syncOverlayVisibility()
+            }
+            ACTION_REFRESH_VOICE -> {
+                voiceManager?.reloadSavedVoice()
             }
         }
         return START_STICKY
@@ -179,16 +187,17 @@ class FloatingOverlayService : Service() {
     }
 
     private fun setupOverlayWindow() {
+        if (overlayRoot != null) {
+            return
+        }
         if (!Settings.canDrawOverlays(this)) {
-            Log.e(TAG, "Overlay permission not granted; stopping overlay service")
-            stopSelf()
+            Log.w(TAG, "Overlay permission not granted; floating icon hidden")
             return
         }
 
         val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         if (wm == null) {
-            Log.e(TAG, "WindowManager unavailable; stopping overlay service")
-            stopSelf()
+            Log.e(TAG, "WindowManager unavailable")
             return
         }
         windowManager = wm
@@ -282,7 +291,7 @@ class FloatingOverlayService : Service() {
             wm.addView(root, params)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to add floating overlay view", e)
-            stopSelf()
+            overlayRoot = null
         }
     }
 
@@ -435,8 +444,9 @@ class FloatingOverlayService : Service() {
             onResult = { command ->
                 if (!isServiceActive) return@startListening
                 val apiKey = loadSavedApiKey()
+                val groqApiKey = loadSavedGroqApiKey()
                 updateVisualState(OverlayVisualState.WORKING, pillText = "Thinking...")
-                agentController.start(apiKey = apiKey, goal = command)
+                agentController.start(apiKey = apiKey, goal = command, groqApiKey = groqApiKey)
             },
             onError = { errorMsg ->
                 if (!isServiceActive) return@startListening
@@ -573,6 +583,24 @@ class FloatingOverlayService : Service() {
         }
     }
 
+    private fun syncOverlayVisibility() {
+        if (isFloatingIconVisible()) {
+            setupOverlayWindow()
+        } else {
+            removeOverlayWindow()
+        }
+    }
+
+    private fun isFloatingIconVisible(): Boolean {
+        return try {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_SHOW_FLOATING_ICON, true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to read show_floating_icon", e)
+            true
+        }
+    }
+
     private fun loadSavedApiKey(): String {
         return try {
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -581,6 +609,18 @@ class FloatingOverlayService : Service() {
                 .trim()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to load Gemini API key", e)
+            ""
+        }
+    }
+
+    private fun loadSavedGroqApiKey(): String {
+        return try {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_GROQ_API_KEY, "")
+                .orEmpty()
+                .trim()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to load Groq API key", e)
             ""
         }
     }
@@ -607,10 +647,15 @@ class FloatingOverlayService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val ACTION_STOP = "com.voiceagent.app.ACTION_STOP_OVERLAY"
         private const val ACTION_REFRESH_WAKE_WORD = "com.voiceagent.app.ACTION_REFRESH_WAKE_WORD"
+        private const val ACTION_REFRESH_OVERLAY_VISIBILITY =
+            "com.voiceagent.app.ACTION_REFRESH_OVERLAY_VISIBILITY"
+        private const val ACTION_REFRESH_VOICE = "com.voiceagent.app.ACTION_REFRESH_VOICE"
         private const val PREFS_NAME = "voice_agent_prefs"
         private const val KEY_API_KEY = "gemini_api_key"
+        private const val KEY_GROQ_API_KEY = "groq_api_key"
         private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
         private const val KEY_CUSTOM_WAKE_WORD = "custom_wake_word"
+        private const val KEY_SHOW_FLOATING_ICON = "show_floating_icon"
         private const val DEFAULT_WAKE_WORD = "hey nova"
 
         private val _isRunning = MutableStateFlow(false)
@@ -625,15 +670,38 @@ class FloatingOverlayService : Service() {
             }
         }
 
+        fun setFloatingIconVisible(context: Context, visible: Boolean) {
+            try {
+                context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_SHOW_FLOATING_ICON, visible)
+                    .apply()
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to save show_floating_icon", e)
+            }
+            if (!_isRunning.value) return
+            sendServiceAction(context, ACTION_REFRESH_OVERLAY_VISIBILITY)
+        }
+
+        fun refreshVoice(context: Context) {
+            if (!_isRunning.value) return
+            sendServiceAction(context, ACTION_REFRESH_VOICE)
+        }
+
         fun refreshWakeWord(context: Context) {
             if (!_isRunning.value) return
+            sendServiceAction(context, ACTION_REFRESH_WAKE_WORD)
+        }
+
+        private fun sendServiceAction(context: Context, action: String) {
             try {
                 val intent = Intent(context, FloatingOverlayService::class.java).apply {
-                    action = ACTION_REFRESH_WAKE_WORD
+                    this.action = action
                 }
                 context.startService(intent)
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to refresh wake word in FloatingOverlayService", e)
+                Log.e(TAG, "Failed to send action '$action' to FloatingOverlayService", e)
             }
         }
 

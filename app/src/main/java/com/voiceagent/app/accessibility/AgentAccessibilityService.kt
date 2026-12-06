@@ -6,13 +6,29 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import com.voiceagent.app.safety.SafetyGuard
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Core Android AccessibilityService providing screen inspection and UI action execution.
+ * Core Android AccessibilityService providing 0ms pre-parsed UI snapshots and UI action execution.
  */
 class AgentAccessibilityService : AccessibilityService() {
 
     private val uiTreeParser = UiTreeParser()
+    private val cacheScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private val cachedCompactUi = AtomicReference("")
+    private val cachedPackageName = AtomicReference("")
+    private val cachedTimestampMs = AtomicLong(0L)
+    private var debounceJob: Job? = null
 
     val actionExecutor: ActionExecutor by lazy {
         ActionExecutor(service = this, treeParser = uiTreeParser)
@@ -30,7 +46,21 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        lastUiChangeTimestamp = SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
+        lastUiChangeTimestamp = now
+
+        val eventType = event?.eventType ?: return
+        if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        ) {
+            return
+        }
+
+        debounceJob?.cancel()
+        debounceJob = cacheScope.launch {
+            delay(CACHE_DEBOUNCE_MS)
+            refreshLiveCache()
+        }
     }
 
     override fun onInterrupt() {
@@ -38,7 +68,7 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        uiTreeParser.clear()
+        clearAllCaches()
         if (instance === this) {
             instance = null
         }
@@ -47,7 +77,8 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        uiTreeParser.clear()
+        clearAllCaches()
+        cacheScope.cancel()
         if (instance === this) {
             instance = null
         }
@@ -72,6 +103,27 @@ class AgentAccessibilityService : AccessibilityService() {
     fun isBlockedScreen(): Boolean = SafetyGuard.isBlockedPackage(getForegroundPackage())
 
     /**
+     * Returns the pre-parsed compact UI immediately (0ms) when fresher than 1500ms
+     * and still on the same unblocked package; otherwise performs a fresh compact parse.
+     */
+    fun getFastScreenSnapshot(): String {
+        if (isBlockedScreen()) {
+            clearLiveSnapshot()
+            uiTreeParser.clear()
+            return ""
+        }
+
+        val snapshot = cachedCompactUi.get()
+        val ageMs = SystemClock.elapsedRealtime() - cachedTimestampMs.get()
+        val currentPkg = getForegroundPackage().orEmpty()
+        if (snapshot.isNotEmpty() && ageMs in 0 until CACHE_FRESH_TTL_MS && cachedPackageName.get() == currentPkg) {
+            return snapshot
+        }
+
+        return captureCompactScreen()
+    }
+
+    /**
      * Captures the currently active window UI hierarchy in ultra-compact `id|type|text|desc` format.
      * Refuses to scrape if the active package is blocked by [SafetyGuard].
      */
@@ -80,17 +132,27 @@ class AgentAccessibilityService : AccessibilityService() {
             val root = rootInActiveWindow
             if (root == null) {
                 uiTreeParser.clear()
+                clearLiveSnapshot()
                 Log.w(TAG, "captureCompactScreen: rootInActiveWindow is null")
                 ""
-            } else if (SafetyGuard.isBlockedPackage(root.packageName?.toString())) {
-                uiTreeParser.clear()
-                Log.w(TAG, "captureCompactScreen blocked for sensitive package: ${root.packageName}")
-                ""
             } else {
-                uiTreeParser.parseCompact(root)
+                val pkg = root.packageName?.toString().orEmpty()
+                if (SafetyGuard.isBlockedPackage(pkg)) {
+                    uiTreeParser.clear()
+                    clearLiveSnapshot()
+                    Log.w(TAG, "captureCompactScreen blocked for sensitive package: $pkg")
+                    ""
+                } else {
+                    val compact = uiTreeParser.parseCompact(root)
+                    cachedCompactUi.set(compact)
+                    cachedPackageName.set(pkg)
+                    cachedTimestampMs.set(SystemClock.elapsedRealtime())
+                    compact
+                }
             }
         } catch (e: Exception) {
             uiTreeParser.clear()
+            clearLiveSnapshot()
             Log.e(TAG, "captureCompactScreen failed", e)
             ""
         }
@@ -109,6 +171,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 "[]"
             } else if (SafetyGuard.isBlockedPackage(root.packageName?.toString())) {
                 uiTreeParser.clear()
+                clearLiveSnapshot()
                 Log.w(TAG, "captureScreenJson blocked for sensitive package: ${root.packageName}")
                 "[]"
             } else {
@@ -133,8 +196,47 @@ class AgentAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun refreshLiveCache() {
+        try {
+            val root = rootInActiveWindow
+            if (root == null) {
+                clearLiveSnapshot()
+                return
+            }
+            val pkg = root.packageName?.toString().orEmpty()
+            if (SafetyGuard.isBlockedPackage(pkg)) {
+                clearLiveSnapshot()
+                uiTreeParser.clear()
+                return
+            }
+            val compact = uiTreeParser.parseCompact(root)
+            cachedCompactUi.set(compact)
+            cachedPackageName.set(pkg)
+            cachedTimestampMs.set(SystemClock.elapsedRealtime())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Background UI cache refresh skipped: ${e.message}")
+        }
+    }
+
+    private fun clearLiveSnapshot() {
+        cachedCompactUi.set("")
+        cachedPackageName.set("")
+        cachedTimestampMs.set(0L)
+    }
+
+    private fun clearAllCaches() {
+        debounceJob?.cancel()
+        debounceJob = null
+        clearLiveSnapshot()
+        uiTreeParser.clear()
+    }
+
     companion object {
         private const val TAG = "VoiceAgent"
+        private const val CACHE_DEBOUNCE_MS = 120L
+        private const val CACHE_FRESH_TTL_MS = 1500L
 
         @Volatile
         var instance: AgentAccessibilityService? = null
