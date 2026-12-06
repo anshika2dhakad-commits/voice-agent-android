@@ -82,8 +82,13 @@ object SkillCache {
                 Log.e(TAG, "Failed to read $FILE_NAME", e)
                 emptyList()
             }
-            _skillsFlow.value = parsed
-            return parsed
+            val cleaned = filterCorruptSkills(parsed)
+            if (cleaned.size != parsed.size) {
+                Log.i(TAG, "Pruned ${parsed.size - cleaned.size} corrupt skill(s) on load")
+                writeSkills(context, cleaned)
+            }
+            _skillsFlow.value = cleaned
+            return cleaned
         }
     }
 
@@ -133,7 +138,8 @@ object SkillCache {
     fun learnFromExecution(
         context: Context,
         goal: String,
-        steps: List<SkillStep>
+        steps: List<SkillStep>,
+        visitedPackages: Collection<String> = emptyList()
     ): LearnedSkill? {
         val realUiActionCount = steps.count {
             it.action == ACTION_OPEN_APP ||
@@ -143,9 +149,17 @@ object SkillCache {
         if (steps.size < 2 || realUiActionCount < 2) {
             return null
         }
+        if (hasRepeatedClickInARow(steps)) {
+            Log.w(TAG, "Skipping skill save: repeated click on identical label 3+ times")
+            return null
+        }
+        if (neverLeftAssistantApp(visitedPackages)) {
+            Log.w(TAG, "Skipping skill save: workflow never left $ASSISTANT_PACKAGE")
+            return null
+        }
 
         val normalizedGoal = normalizeCommand(goal)
-        if (normalizedGoal.isEmpty()) {
+        if (normalizedGoal.isEmpty() || NOTIFICATION_SKILL_REGEX.containsMatchIn(normalizedGoal)) {
             return null
         }
 
@@ -510,11 +524,60 @@ object SkillCache {
         return out
     }
 
+    /**
+     * Returns true when [steps] clicks the exact same non-empty label [minRunLength]+ times in a row.
+     */
+    internal fun hasRepeatedClickInARow(
+        steps: List<SkillStep>,
+        minRunLength: Int = 3
+    ): Boolean {
+        var lastLabel = ""
+        var consecutiveCount = 0
+        for (step in steps) {
+            if (step.action == ACTION_CLICK_LABEL) {
+                val normalized = normalizeCommand(step.targetLabel)
+                if (normalized.isNotEmpty() && normalized == lastLabel) {
+                    consecutiveCount++
+                    if (consecutiveCount >= minRunLength) {
+                        return true
+                    }
+                } else {
+                    lastLabel = normalized
+                    consecutiveCount = if (normalized.isNotEmpty()) 1 else 0
+                }
+            } else {
+                lastLabel = ""
+                consecutiveCount = 0
+            }
+        }
+        return false
+    }
+
+    /**
+     * Returns true when [visitedPackages] was recorded and never left [ASSISTANT_PACKAGE].
+     */
+    internal fun neverLeftAssistantApp(visitedPackages: Collection<String>): Boolean {
+        if (visitedPackages.isEmpty()) return false
+        return visitedPackages.all { it.trim().equals(ASSISTANT_PACKAGE, ignoreCase = true) }
+    }
+
+    /**
+     * Filters out corrupt notification skills or 3+ identical repeated-click loops.
+     */
+    internal fun filterCorruptSkills(skills: List<LearnedSkill>): List<LearnedSkill> {
+        return skills.filterNot { skill ->
+            NOTIFICATION_SKILL_REGEX.containsMatchIn(skill.pattern) ||
+                hasRepeatedClickInARow(skill.steps)
+        }
+    }
+
+    const val ASSISTANT_PACKAGE = "com.voiceagent.app"
     const val ACTION_OPEN_APP = "open_app"
     const val ACTION_CLICK_LABEL = "click_label"
     const val ACTION_TYPE_INPUT = "type_input"
     const val ACTION_SCROLL = "scroll"
 
+    private val NOTIFICATION_SKILL_REGEX = Regex("\\bnotifications?\\b", RegexOption.IGNORE_CASE)
     private val WHITESPACE_REGEX = Regex("\\s+")
     private val PLACEHOLDER_REGEX = Regex("\\{var\\d+\\}")
     private const val OPTIONAL_FILLER_PREFIX_REGEX =

@@ -388,8 +388,7 @@ class LocalCommandRouter {
         lower: String,
         context: Context
     ): RouteResult? {
-        val cleanLower = lower.trim().trimEnd('.', ',', '?', '!').trim()
-        if (cleanLower !in READ_NOTIFICATION_PHRASES) {
+        if (!isNotificationReadCommand(lower)) {
             return null
         }
 
@@ -1336,6 +1335,19 @@ class LocalCommandRouter {
             return VAULT_QUERY_REGEX.containsMatchIn(clean)
         }
 
+        /**
+         * Returns true when [command] asks to read or check notifications locally (0 API calls).
+         */
+        internal fun isNotificationReadCommand(command: String): Boolean {
+            val clean = normalizeCommandText(command)
+                .lowercase()
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (clean.isEmpty()) return false
+            return NOTIFICATION_WORD_REGEX.containsMatchIn(clean) &&
+                NOTIFICATION_ACTION_REGEX.containsMatchIn(clean)
+        }
+
         private fun parseScrollCount(rawToken: String): Int? {
             return when (rawToken.trim().lowercase()) {
                 "two" -> 2
@@ -1413,15 +1425,13 @@ class LocalCommandRouter {
             RegexOption.IGNORE_CASE
         )
 
-        private val READ_NOTIFICATION_PHRASES = setOf(
-            "read my notifications",
-            "read notifications",
-            "check notifications",
-            "check my notifications",
-            "any notifications",
-            "what are my notifications",
-            "show my notifications",
-            "do i have any notifications"
+        private val NOTIFICATION_WORD_REGEX = Regex(
+            "\\bnotifications?\\b",
+            RegexOption.IGNORE_CASE
+        )
+        private val NOTIFICATION_ACTION_REGEX = Regex(
+            "\\b(read|check|show|any|what|tell)\\b",
+            RegexOption.IGNORE_CASE
         )
 
         private val IDENTITY_PHRASES = setOf(

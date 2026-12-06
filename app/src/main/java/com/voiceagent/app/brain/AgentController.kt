@@ -71,6 +71,7 @@ class AgentController(
 
     private val stepHistory = mutableListOf<String>()
     private val recordedSkillSteps = mutableListOf<SkillStep>()
+    private val visitedPackages = linkedSetOf<String>()
     private val failedActionsForScreen = mutableSetOf<String>()
 
     private var currentApiKey: String = ""
@@ -91,8 +92,11 @@ class AgentController(
 
     private data class PendingSensitiveAction(
         val step: Int,
+        val goal: String,
         val modelUsed: String,
-        val action: AgentAction
+        val action: AgentAction,
+        val label: String,
+        val stepHistorySnapshot: List<String> = emptyList()
     )
 
     private data class PendingSkillClick(
@@ -165,7 +169,7 @@ class AgentController(
             setIdleError("Enter a reply before resuming.")
             return
         }
-        if (currentGoal.isEmpty() && pendingSkillConfirm == null) {
+        if (currentGoal.isEmpty() && pendingSensitiveAction == null && pendingSkillConfirm == null) {
             setIdleError("No paused task to resume.")
             return
         }
@@ -211,10 +215,10 @@ class AgentController(
             PersonalMemory.saveNote(service, trimmedReply)
         }
 
-        val skillPending = pendingSkillConfirm
         val confirmedPending = pendingSensitiveAction
-        pendingSkillConfirm = null
+        val skillPending = pendingSkillConfirm
         pendingSensitiveAction = null
+        pendingSkillConfirm = null
         lastAskedQuestion = ""
         activeJob?.cancel()
 
@@ -229,6 +233,71 @@ class AgentController(
         }
 
         activeJob = controllerScope.launch {
+            if (confirmedPending != null && isAffirmativeReply(trimmedReply)) {
+                currentGoal = confirmedPending.goal.ifEmpty { currentGoal }
+                if (stepHistory.isEmpty() && confirmedPending.stepHistorySnapshot.isNotEmpty()) {
+                    stepHistory.addAll(confirmedPending.stepHistorySnapshot)
+                }
+                if (stepsExecutedInTask < confirmedPending.step) {
+                    stepsExecutedInTask = confirmedPending.step
+                }
+                val targetId = when (val confirmedAction = confirmedPending.action) {
+                    is AgentAction.Click -> confirmedAction.id
+                    is AgentAction.LongPress -> confirmedAction.id
+                    is AgentAction.DoubleTap -> confirmedAction.id
+                    else -> null
+                }
+                confirmedNodeId = targetId
+                val outcome = handleAction(
+                    step = confirmedPending.step,
+                    modelUsed = confirmedPending.modelUsed,
+                    action = confirmedPending.action,
+                    service = service,
+                    bypassSafetyGuard = true
+                )
+                confirmedNodeId = null
+                if (outcome.succeeded) {
+                    val actionDesc = "${confirmedPending.action::class.simpleName}(${confirmedPending.label})"
+                    val confirmLog = "Step [safety-confirmed] [OK]: $actionDesc"
+                    Log.i(TAG, confirmLog)
+                    appendLog(confirmLog)
+                    if (isFinalConfirmedActionLabel(confirmedPending.label)) {
+                        maybeLearnSkillFromExecution(service)
+                        val doneMessage = "Done."
+                        appendLog("Done: $doneMessage")
+                        _uiState.update {
+                            it.copy(
+                                isRunning = false,
+                                awaitingUserReply = false,
+                                pendingQuestion = "",
+                                statusText = doneMessage,
+                                shortStatus = doneMessage
+                            )
+                        }
+                        _events.tryEmit(AgentEvent.Done(doneMessage))
+                        return@launch
+                    }
+                }
+                when (outcome.flow) {
+                    StepOutcome.STOP -> return@launch
+                    StepOutcome.SETTLE_OPEN -> waitForUiSettle(service, minWaitMs = 450L, maxWaitMs = 1200L)
+                    StepOutcome.SETTLE_ACTION -> waitForUiSettle(service, minWaitMs = 450L, maxWaitMs = 1200L)
+                    StepOutcome.NO_DELAY -> Unit
+                }
+                if (isActive) {
+                    if (!hasAnyApiKey()) {
+                        finishWithError("Enter a Groq or Gemini API key first.")
+                        return@launch
+                    }
+                    runLoop(
+                        apiKey = currentApiKey,
+                        goal = currentGoal,
+                        startStep = confirmedPending.step + 1
+                    )
+                }
+                return@launch
+            }
+
             if (skillPending != null && isAffirmativeReply(trimmedReply)) {
                 val clicked = service.executeAction { clickById(skillPending.nodeId) }
                 if (clicked) {
@@ -255,38 +324,18 @@ class AgentController(
                 return@launch
             }
 
-            if (confirmedPending != null && isAffirmativeReply(trimmedReply)) {
-                val targetId = when (val confirmedAction = confirmedPending.action) {
-                    is AgentAction.Click -> confirmedAction.id
-                    is AgentAction.LongPress -> confirmedAction.id
-                    is AgentAction.DoubleTap -> confirmedAction.id
-                    else -> null
-                }
-                confirmedNodeId = targetId
-                val outcome = handleAction(
-                    step = confirmedPending.step,
-                    modelUsed = confirmedPending.modelUsed,
-                    action = confirmedPending.action,
-                    service = service,
-                    bypassSafetyGuard = true
-                )
-                confirmedNodeId = null
-                when (outcome.flow) {
-                    StepOutcome.STOP -> return@launch
-                    StepOutcome.SETTLE_OPEN -> waitForUiSettle(service, minWaitMs = 450L, maxWaitMs = 1200L)
-                    StepOutcome.SETTLE_ACTION -> waitForUiSettle(service, minWaitMs = 450L, maxWaitMs = 1200L)
-                    StepOutcome.NO_DELAY -> Unit
-                }
-            } else {
-                confirmedNodeId = null
-            }
-
+            confirmedNodeId = null
             if (isActive) {
                 if (!hasAnyApiKey()) {
                     finishWithError("Enter a Groq or Gemini API key first.")
                     return@launch
                 }
-                runLoop(apiKey = currentApiKey, goal = currentGoal)
+                val resumeStartStep = confirmedPending?.let { it.step + 1 }
+                runLoop(
+                    apiKey = currentApiKey,
+                    goal = currentGoal,
+                    startStep = resumeStartStep
+                )
             }
         }
     }
@@ -350,6 +399,7 @@ class AgentController(
     private fun resetTaskState() {
         stepHistory.clear()
         recordedSkillSteps.clear()
+        visitedPackages.clear()
         failedActionsForScreen.clear()
         stepsExecutedInTask = 0
         failedStepsInTask = 0
@@ -649,7 +699,14 @@ class AgentController(
         runLoop(apiKey = apiKey, goal = resolvedGoal)
     }
 
-    private suspend fun CoroutineScope.runLoop(apiKey: String, goal: String) {
+    private suspend fun CoroutineScope.runLoop(
+        apiKey: String,
+        goal: String,
+        startStep: Int? = null
+    ) {
+        if (startStep != null && stepsExecutedInTask < startStep - 1) {
+            stepsExecutedInTask = startStep - 1
+        }
         var lastCompactScreen: String? = null
         var sameScreenCount = 0
 
@@ -665,6 +722,7 @@ class AgentController(
                     stopForSafetyNotice(PRIVACY_PAUSE_MESSAGE, "Paused for privacy")
                     return
                 }
+                recordForegroundPackage(service)
 
                 stepsExecutedInTask++
                 val step = stepsExecutedInTask
@@ -1121,23 +1179,7 @@ class AgentController(
                     )
                 }
 
-                val realActionCount = recordedSkillSteps.count { it.action in REAL_UI_SKILL_ACTIONS }
-                if (!isReplayingSkill &&
-                    !isReadOnlyQuery &&
-                    failedStepsInTask <= 1 &&
-                    realActionCount >= 2
-                ) {
-                    val learned = SkillCache.learnFromExecution(
-                        context = service,
-                        goal = goalForMemory,
-                        steps = recordedSkillSteps
-                    )
-                    if (learned != null) {
-                        val learnLine = "Learned skill saved: \"${learned.pattern}\" (${learned.steps.size} steps)"
-                        Log.i(TAG, learnLine)
-                        appendLog(learnLine)
-                    }
-                }
+                maybeLearnSkillFromExecution(service)
 
                 _uiState.update {
                     it.copy(
@@ -1407,8 +1449,11 @@ class AgentController(
             val question = "Should I $displayVerb $effectiveLabel?"
             pendingSensitiveAction = PendingSensitiveAction(
                 step = step,
+                goal = currentGoal,
                 modelUsed = modelUsed,
-                action = pendingAction
+                action = pendingAction,
+                label = effectiveLabel,
+                stepHistorySnapshot = stepHistory.toList()
             )
             lastAskedQuestion = question
             val logLine = "Step $step/$MAX_STEPS [safety]: Sensitive action '$effectiveLabel' — asking confirmation."
@@ -1619,6 +1664,41 @@ class AgentController(
         return lower in META_RECALL_COMMANDS
     }
 
+    private fun recordForegroundPackage(service: AgentAccessibilityService) {
+        try {
+            service.getForegroundPackage()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { visitedPackages.add(it) }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to record foreground package", e)
+        }
+    }
+
+    private fun maybeLearnSkillFromExecution(service: AgentAccessibilityService) {
+        val goalForMemory = originalGoalForLearning.ifEmpty { currentGoal }
+        val isReadOnlyQuery = LocalCommandRouter.isCacheableReadOnlyQuery(goalForMemory)
+        val realActionCount = recordedSkillSteps.count { it.action in REAL_UI_SKILL_ACTIONS }
+        recordForegroundPackage(service)
+        if (!isReplayingSkill &&
+            !isReadOnlyQuery &&
+            failedStepsInTask <= 1 &&
+            realActionCount >= 2
+        ) {
+            val learned = SkillCache.learnFromExecution(
+                context = service,
+                goal = goalForMemory,
+                steps = recordedSkillSteps,
+                visitedPackages = visitedPackages
+            )
+            if (learned != null) {
+                val learnLine = "Learned skill saved: \"${learned.pattern}\" (${learned.steps.size} steps)"
+                Log.i(TAG, learnLine)
+                appendLog(learnLine)
+            }
+        }
+    }
+
     private enum class StepOutcome {
         STOP,
         SETTLE_OPEN,
@@ -1737,6 +1817,18 @@ class AgentController(
                 return true
             }
             return AFFIRMATIVE_PREFIXES.any { prefix -> normalized.startsWith(prefix) }
+        }
+
+        private val FINAL_CONFIRMED_ACTION_REGEX = Regex(
+            "\\b(send|save|delete)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        /**
+         * Returns true when a confirmed sensitive action is a terminal commit (Send/Save/Delete).
+         */
+        internal fun isFinalConfirmedActionLabel(label: String): Boolean {
+            return FINAL_CONFIRMED_ACTION_REGEX.containsMatchIn(label.trim())
         }
 
         private const val VAULT_QA_SYSTEM_PROMPT =

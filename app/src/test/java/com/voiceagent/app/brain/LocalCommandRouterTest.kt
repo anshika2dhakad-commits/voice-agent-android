@@ -2,6 +2,9 @@ package com.voiceagent.app.brain
 
 import android.provider.Settings
 import com.voiceagent.app.knowledge.FileSearchManager
+import com.voiceagent.app.memory.LearnedSkill
+import com.voiceagent.app.memory.SkillCache
+import com.voiceagent.app.memory.SkillStep
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -166,5 +169,72 @@ class LocalCommandRouterTest {
         for (reply in listOf("yes", "yeah", "yep", "confirm", "ok", "send", "do it")) {
             assertTrue("Expected affirmative reply for '$reply'", AgentController.isAffirmativeReplyNormalized(reply))
         }
+    }
+
+    @Test
+    fun notificationReadRouter_matchesPairedKeywordsLocally() {
+        for (phrase in listOf(
+            "read my notifications loud",
+            "read my notifications aloud",
+            "Hey Jarvis, check my notifications!",
+            "tell me what notifications I have",
+            "show my notifications",
+            "any notifications?",
+            "what are my notifications"
+        )) {
+            assertTrue(
+                "Expected local notification route for '$phrase'",
+                LocalCommandRouter.isNotificationReadCommand(phrase)
+            )
+        }
+        assertFalse(LocalCommandRouter.isNotificationReadCommand("open notifications"))
+        assertFalse(LocalCommandRouter.isNotificationReadCommand("open whatsapp"))
+    }
+
+    @Test
+    fun safetyConfirmationAndSkillCacheGuards_preventInfiniteLoops() {
+        assertTrue(AgentController.isFinalConfirmedActionLabel("Send"))
+        assertTrue(AgentController.isFinalConfirmedActionLabel("Save note"))
+        assertTrue(AgentController.isFinalConfirmedActionLabel("Delete"))
+        assertFalse(AgentController.isFinalConfirmedActionLabel("Continue"))
+
+        val threeRepeatClicks = listOf(
+            SkillStep(SkillCache.ACTION_CLICK_LABEL, "Allow", ""),
+            SkillStep(SkillCache.ACTION_CLICK_LABEL, "Allow", ""),
+            SkillStep(SkillCache.ACTION_CLICK_LABEL, "Allow", "")
+        )
+        assertTrue(SkillCache.hasRepeatedClickInARow(threeRepeatClicks))
+
+        val normalSteps = listOf(
+            SkillStep(SkillCache.ACTION_OPEN_APP, "WhatsApp", ""),
+            SkillStep(SkillCache.ACTION_CLICK_LABEL, "Anshika", ""),
+            SkillStep(SkillCache.ACTION_TYPE_INPUT, "Message", "hi")
+        )
+        assertFalse(SkillCache.hasRepeatedClickInARow(normalSteps))
+
+        assertTrue(SkillCache.neverLeftAssistantApp(listOf(SkillCache.ASSISTANT_PACKAGE)))
+        assertFalse(
+            SkillCache.neverLeftAssistantApp(
+                listOf(SkillCache.ASSISTANT_PACKAGE, "com.whatsapp")
+            )
+        )
+
+        val cleaned = SkillCache.filterCorruptSkills(
+            listOf(
+                LearnedSkill(
+                    id = "bad1",
+                    pattern = "read my notifications loud",
+                    appName = "",
+                    steps = normalSteps
+                ),
+                LearnedSkill(
+                    id = "good1",
+                    pattern = "send {var1} on whatsapp",
+                    appName = "WhatsApp",
+                    steps = normalSteps
+                )
+            )
+        )
+        assertEquals(listOf("good1"), cleaned.map { it.id })
     }
 }
