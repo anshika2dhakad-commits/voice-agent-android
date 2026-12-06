@@ -128,7 +128,9 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         mutableStateOf(prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false))
     }
     var selectedVoiceName by remember { mutableStateOf(VoiceManager.getSavedVoiceName(context)) }
+    var selectedSlotId by remember { mutableStateOf("") }
     var voiceMenuExpanded by remember { mutableStateOf(false) }
+    var voiceStatusMessage by remember { mutableStateOf("") }
     var commandText by remember { mutableStateOf("") }
     var replyText by remember { mutableStateOf("") }
 
@@ -194,6 +196,7 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 refreshPermissions()
+                voiceManager.refreshVoices()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -321,8 +324,10 @@ private fun VoiceAgentScreen(agentController: AgentController) {
             )
         }
 
-        val selectedVoiceOption = availableVoices.firstOrNull { it.name == selectedVoiceName }
+        val selectedVoiceOption = availableVoices.firstOrNull { it.id == selectedSlotId }
+            ?: availableVoices.firstOrNull { it.name.isNotEmpty() && it.name == selectedVoiceName }
             ?: availableVoices.firstOrNull()
+        val hasMissingVoices = availableVoices.any { !it.isInstalled }
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
                 text = "Assistant Voice",
@@ -345,7 +350,7 @@ private fun VoiceAgentScreen(agentController: AgentController) {
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = selectedVoiceOption?.label ?: "Default System Voice",
+                            text = selectedVoiceOption?.label ?: "Loading voices...",
                             maxLines = 1
                         )
                     }
@@ -355,7 +360,7 @@ private fun VoiceAgentScreen(agentController: AgentController) {
                     ) {
                         if (availableVoices.isEmpty()) {
                             DropdownMenuItem(
-                                text = { Text("No extra TTS voices found") },
+                                text = { Text("Loading Google TTS voices...") },
                                 onClick = { voiceMenuExpanded = false }
                             )
                         } else {
@@ -364,9 +369,16 @@ private fun VoiceAgentScreen(agentController: AgentController) {
                                     text = { Text(option.label) },
                                     onClick = {
                                         voiceMenuExpanded = false
-                                        selectedVoiceName = option.name
-                                        voiceManager.setVoiceByName(option.name)
-                                        FloatingOverlayService.refreshVoice(context)
+                                        selectedSlotId = option.id
+                                        if (option.isInstalled && option.name.isNotEmpty()) {
+                                            selectedVoiceName = option.name
+                                            voiceStatusMessage = ""
+                                            voiceManager.setVoiceByName(option.name)
+                                            FloatingOverlayService.refreshVoice(context)
+                                        } else {
+                                            voiceStatusMessage =
+                                                "${option.label} requires Google TTS voice data. Tap 'Download Voices'."
+                                        }
                                     }
                                 )
                             }
@@ -375,12 +387,35 @@ private fun VoiceAgentScreen(agentController: AgentController) {
                 }
                 Button(
                     onClick = {
-                        val nameToPreview = selectedVoiceOption?.name ?: selectedVoiceName
-                        voiceManager.previewVoice(nameToPreview)
-                        FloatingOverlayService.refreshVoice(context)
+                        val option = selectedVoiceOption
+                        if (option != null && voiceManager.previewVoice(option)) {
+                            selectedVoiceName = option.name
+                            voiceStatusMessage = ""
+                            FloatingOverlayService.refreshVoice(context)
+                        } else {
+                            voiceStatusMessage =
+                                "This voice pack isn't downloaded yet. Tap 'Download Voices' below."
+                        }
                     }
                 ) {
                     Text(text = "Preview")
+                }
+            }
+
+            if (voiceStatusMessage.isNotEmpty()) {
+                Text(
+                    text = voiceStatusMessage,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+
+            if (hasMissingVoices || availableVoices.isEmpty()) {
+                OutlinedButton(
+                    onClick = { VoiceManager.openVoiceDataInstaller(context) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(text = "Download Indian / Hindi Voices (Google TTS)")
                 }
             }
         }
