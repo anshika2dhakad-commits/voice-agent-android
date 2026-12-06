@@ -1,5 +1,6 @@
 package com.voiceagent.app.brain
 
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -14,6 +15,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -44,9 +47,18 @@ class GeminiClient {
         }
 
         var lastFailure = "Unknown error"
+        val nowMs = SystemClock.elapsedRealtime()
 
         for (model in models) {
             currentCoroutineContext().ensureActive()
+
+            if (model in unavailableModels) {
+                continue
+            }
+            val blockedUntil = rateLimitedUntilMs[model] ?: 0L
+            if (nowMs < blockedUntil) {
+                continue
+            }
 
             val payload = buildRequestPayload(model, systemPrompt, userPrompt)
             val url = "$BASE_URL/$model:generateContent"
@@ -77,6 +89,12 @@ class GeminiClient {
                     val apiError = extractErrorMessage(responseBody)
                     lastFailure = "$model failed (HTTP $code): $apiError"
 
+                    if (code == 429) {
+                        rateLimitedUntilMs[model] = SystemClock.elapsedRealtime() + QUOTA_COOLDOWN_MS
+                    } else if (code == 404) {
+                        unavailableModels.add(model)
+                    }
+
                     if (code in RETRYABLE_HTTP_CODES) {
                         Log.w(TAG, "Model $model unavailable (HTTP $code: $apiError). Trying next fallback model.")
                         retryWithBackoff = (code == HTTP_SERVICE_UNAVAILABLE)
@@ -89,11 +107,11 @@ class GeminiClient {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IOException) {
-                Log.e(TAG, "Network error calling $model", e)
-                return GeminiResult.Error("Network error: ${e.message ?: "Check internet connection"}")
+                lastFailure = "Network error ($model): ${e.message ?: "timeout"}"
+                Log.w(TAG, "Network error calling $model (${e.message}); trying next fallback model.")
             } catch (e: Exception) {
+                lastFailure = "Request error ($model): ${e.message ?: "Unknown error"}"
                 Log.e(TAG, "Unexpected error calling $model", e)
-                return GeminiResult.Error("Request error: ${e.message ?: "Unknown error"}")
             }
 
             if (retryWithBackoff) {
@@ -179,17 +197,21 @@ class GeminiClient {
         private const val TAG = "VoiceAgent"
         private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
         private const val HTTP_SERVICE_UNAVAILABLE = 503
-        private const val BACKOFF_503_DELAY_MS = 1000L
-        private const val MAX_OUTPUT_TOKENS = 200
+        private const val BACKOFF_503_DELAY_MS = 500L
+        private const val QUOTA_COOLDOWN_MS = 10 * 60_000L
+        private const val MAX_OUTPUT_TOKENS = 250
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val RETRYABLE_HTTP_CODES = setOf(429, 503, 404)
+
+        private val unavailableModels: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+        private val rateLimitedUntilMs = ConcurrentHashMap<String, Long>()
 
         private val sharedHttpClient: OkHttpClient = OkHttpClient.Builder()
             .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
             .build()
 
         val DEFAULT_FALLBACK_MODELS: List<String> = listOf(

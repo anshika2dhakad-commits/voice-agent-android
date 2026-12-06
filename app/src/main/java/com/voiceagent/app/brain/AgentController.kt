@@ -196,6 +196,10 @@ class AgentController(
             return
         }
 
+        if (!isAffirmativeReply(trimmedReply) && trimmedReply.split(Regex("\\s+")).size >= 3) {
+            PersonalMemory.saveNote(service, trimmedReply)
+        }
+
         val skillPending = pendingSkillConfirm
         val confirmedPending = pendingConfirmClick
         pendingSkillConfirm = null
@@ -333,6 +337,14 @@ class AgentController(
             val line = "Step 0 [local] [OK]: ${localResult.message}"
             Log.i(TAG, line)
             appendLog(line)
+            if (!isMetaRecallCommand(rawGoal)) {
+                PersonalMemory.recordInteraction(
+                    context = service,
+                    query = rawGoal,
+                    answer = localResult.message,
+                    cacheable = false
+                )
+            }
             _uiState.update {
                 it.copy(
                     isRunning = false,
@@ -455,32 +467,34 @@ class AgentController(
 
                 when (step.action) {
                     SkillCache.ACTION_OPEN_APP -> {
-                        val opened = activeService.executeAction { openApp(step.targetLabel) }
+                        val targetApp = skillMatch.resolveTemplate(step.targetLabel)
+                        val opened = activeService.executeAction { openApp(targetApp) }
                         if (!opened) {
-                            handOffSkillToGemini(apiKey, resolvedGoal, "open_app(${step.targetLabel})")
+                            handOffSkillToGemini(apiKey, resolvedGoal, "open_app($targetApp)")
                             return
                         }
-                        recordSkillReplayStep("open_app(${step.targetLabel})", step)
-                        _events.tryEmit(AgentEvent.Speak("Opening ${step.targetLabel}"))
+                        recordSkillReplayStep("open_app($targetApp)", step.copy(targetLabel = targetApp))
+                        _events.tryEmit(AgentEvent.Speak("Opening $targetApp"))
                         waitForUiSettle(activeService, minWaitMs = 450L, maxWaitMs = 1200L)
                     }
                     SkillCache.ACTION_CLICK_LABEL -> {
-                        val nodeId = activeService.actionExecutor.findNodeIdByLabel(step.targetLabel)
+                        val targetLabel = skillMatch.resolveTemplate(step.targetLabel)
+                        val nodeId = activeService.actionExecutor.findNodeIdByLabel(targetLabel)
                         if (nodeId == null) {
-                            handOffSkillToGemini(apiKey, resolvedGoal, "click(${step.targetLabel})")
+                            handOffSkillToGemini(apiKey, resolvedGoal, "click($targetLabel)")
                             return
                         }
-                        if (SafetyGuard.isSensitiveAction(step.targetLabel)) {
-                            val question = "Should I tap ${step.targetLabel}?"
+                        if (SafetyGuard.isSensitiveAction(targetLabel)) {
+                            val question = "Should I tap $targetLabel?"
                             pendingSkillConfirm = PendingSkillClick(
                                 match = skillMatch,
                                 stepIndex = index,
                                 nodeId = nodeId,
-                                label = step.targetLabel,
+                                label = targetLabel,
                                 resolvedGoal = resolvedGoal
                             )
                             lastAskedQuestion = question
-                            val logLine = "Step [skill] [safety]: Sensitive action '${step.targetLabel}' — asking confirmation."
+                            val logLine = "Step [skill] [safety]: Sensitive action '$targetLabel' — asking confirmation."
                             Log.i(TAG, logLine)
                             appendLog(logLine)
                             _uiState.update {
@@ -498,17 +512,18 @@ class AgentController(
 
                         val clicked = activeService.executeAction { clickById(nodeId) }
                         if (!clicked) {
-                            handOffSkillToGemini(apiKey, resolvedGoal, "click(${step.targetLabel})")
+                            handOffSkillToGemini(apiKey, resolvedGoal, "click($targetLabel)")
                             return
                         }
-                        recordSkillReplayStep("click(${step.targetLabel})", step)
+                        recordSkillReplayStep("click($targetLabel)", step.copy(targetLabel = targetLabel))
                         waitForUiSettle(activeService, minWaitMs = 250L, maxWaitMs = 900L)
                     }
                     SkillCache.ACTION_TYPE_INPUT -> {
-                        val valueToType = step.valueTemplate.replace("{var1}", skillMatch.extractedVar1)
-                        val inputId = activeService.actionExecutor.findInputNodeIdByLabel(step.targetLabel)
+                        val inputLabel = skillMatch.resolveTemplate(step.targetLabel)
+                        val valueToType = skillMatch.resolveTemplate(step.valueTemplate)
+                        val inputId = activeService.actionExecutor.findInputNodeIdByLabel(inputLabel)
                         if (inputId == null) {
-                            handOffSkillToGemini(apiKey, resolvedGoal, "type(${step.targetLabel})")
+                            handOffSkillToGemini(apiKey, resolvedGoal, "type($inputLabel)")
                             return
                         }
                         val typed = activeService.executeAction { typeText(inputId, valueToType) }
@@ -516,16 +531,20 @@ class AgentController(
                             handOffSkillToGemini(apiKey, resolvedGoal, "type($valueToType)")
                             return
                         }
-                        recordSkillReplayStep("type(\"$valueToType\")", step.copy(valueTemplate = valueToType))
+                        recordSkillReplayStep(
+                            "type(\"$valueToType\")",
+                            step.copy(targetLabel = inputLabel, valueTemplate = valueToType)
+                        )
                         waitForUiSettle(activeService, minWaitMs = 250L, maxWaitMs = 900L)
                     }
                     SkillCache.ACTION_SCROLL -> {
-                        val scrolled = activeService.executeAction { scroll(step.targetLabel) }
+                        val direction = skillMatch.resolveTemplate(step.targetLabel)
+                        val scrolled = activeService.executeAction { scroll(direction) }
                         if (!scrolled) {
-                            handOffSkillToGemini(apiKey, resolvedGoal, "scroll(${step.targetLabel})")
+                            handOffSkillToGemini(apiKey, resolvedGoal, "scroll($direction)")
                             return
                         }
-                        recordSkillReplayStep("scroll(${step.targetLabel})", step)
+                        recordSkillReplayStep("scroll($direction)", step.copy(targetLabel = direction))
                         waitForUiSettle(activeService, minWaitMs = 250L, maxWaitMs = 900L)
                     }
                     else -> {
@@ -607,7 +626,16 @@ class AgentController(
                 val step = stepsExecutedInTask
 
                 updateStatus("Step $step/$MAX_STEPS: Reading screen...", "Reading screen...")
-                val compactScreen = service.getFastScreenSnapshot()
+                var compactScreen = service.getFastScreenSnapshot()
+                if (compactScreen.isBlank() && !service.isBlockedScreen()) {
+                    for (attempt in 1..2) {
+                        delay(TRANSIENT_SCREEN_RETRY_MS)
+                        currentCoroutineContext().ensureActive()
+                        if (service.isBlockedScreen()) break
+                        compactScreen = service.captureCompactScreen()
+                        if (compactScreen.isNotBlank()) break
+                    }
+                }
 
                 if (service.isBlockedScreen()) {
                     stopForSafetyNotice(PRIVACY_PAUSE_MESSAGE, "Paused for privacy")
@@ -805,10 +833,21 @@ class AgentController(
                 Log.i(TAG, msg)
                 appendLog(msg)
 
-                if (!isReplayingSkill && recordedSkillSteps.size >= 2) {
+                val goalForMemory = originalGoalForLearning.ifEmpty { currentGoal }
+                val isReadOnlyQuery = LocalCommandRouter.isCacheableReadOnlyQuery(goalForMemory)
+                if (goalForMemory.isNotBlank() && !isMetaRecallCommand(goalForMemory)) {
+                    PersonalMemory.recordInteraction(
+                        context = service,
+                        query = goalForMemory,
+                        answer = action.message,
+                        cacheable = isReadOnlyQuery
+                    )
+                }
+
+                if (!isReplayingSkill && !isReadOnlyQuery && recordedSkillSteps.size >= 2) {
                     val learned = SkillCache.learnFromExecution(
                         context = service,
-                        goal = originalGoalForLearning.ifEmpty { currentGoal },
+                        goal = goalForMemory,
                         steps = recordedSkillSteps
                     )
                     if (learned != null) {
@@ -886,7 +925,12 @@ class AgentController(
             }
             is AgentAction.Scroll -> {
                 val success = service.executeAction { scroll(action.direction) }
-                recordStep(step, modelUsed, "scroll(${action.direction}) — ${action.reason}", action.reason, success)
+                val scrollHint = if (success) {
+                    action.reason
+                } else {
+                    "${action.reason} (cannot scroll ${action.direction}; use Search, tap a visible item, or go_back instead)"
+                }
+                recordStep(step, modelUsed, "scroll(${action.direction}) — $scrollHint", action.reason, success)
                 if (success) {
                     recordedSkillSteps.add(SkillStep(SkillCache.ACTION_SCROLL, action.direction, ""))
                 }
@@ -1097,6 +1141,11 @@ class AgentController(
         _uiState.update { it.copy(logs = it.logs + entry) }
     }
 
+    private fun isMetaRecallCommand(raw: String): Boolean {
+        val lower = raw.trim().lowercase().trimEnd('.', '?', '!')
+        return lower in META_RECALL_COMMANDS
+    }
+
     private enum class StepOutcome {
         STOP,
         SETTLE_OPEN,
@@ -1110,6 +1159,7 @@ class AgentController(
         private const val TAG = "VoiceAgent"
         private const val MAX_STEPS = 12
         private const val INTRA_BATCH_DELAY_MS = 150L
+        private const val TRANSIENT_SCREEN_RETRY_MS = 350L
         private const val UI_SETTLE_POLL_MS = 50L
         private const val PLAY_STORE_PACKAGE = "com.android.vending"
         private const val PLAY_STORE_POLL_MS = 2500L
@@ -1120,6 +1170,18 @@ class AgentController(
         private const val EMPTY_TREE_MESSAGE = "I can't read this screen."
 
         private val PLAY_STORE_OPEN_LABELS = setOf("open", "play")
+
+        private val META_RECALL_COMMANDS = setOf(
+            "repeat that",
+            "say that again",
+            "what did you say",
+            "repeat your answer",
+            "repeat last answer",
+            "what did i say",
+            "what did i just say",
+            "what did i tell you",
+            "repeat what i said"
+        )
 
         private val REFUSAL_PHRASES = setOf(
             "no",

@@ -10,6 +10,8 @@ import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Environment
+import android.os.StatFs
 import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.MediaStore
@@ -20,6 +22,7 @@ import androidx.core.content.ContextCompat
 import com.voiceagent.app.accessibility.AgentAccessibilityService
 import com.voiceagent.app.memory.PersonalMemory
 import com.voiceagent.app.memory.RoutineManager
+import com.voiceagent.app.memory.SkillCache
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
@@ -75,11 +78,25 @@ class LocalCommandRouter {
             return RouteResult.NotHandled
         }
 
-        handleRemember(trimmed, service)?.let { return it }
-        handleRoutine(trimmed, service)?.let { return it }
+        val cleaned = stripPolitePrefix(trimmed)
 
-        val resolved = PersonalMemory.resolveAliases(service, trimmed)
-        return routeSingleStep(resolved, service)
+        handleRecallOrRepeat(cleaned, service)?.let { return it }
+        handleRemember(cleaned, service)?.let { return it }
+        handleRoutine(cleaned, service)?.let { return it }
+        handleConversationalIdentity(cleaned, service)?.let { return it }
+
+        val resolved = PersonalMemory.resolveAliases(service, cleaned)
+        val singleResult = routeSingleStep(resolved, service)
+        if (singleResult !is RouteResult.NotHandled) {
+            return singleResult
+        }
+
+        if (isCacheableReadOnlyQuery(resolved) && !wantsFreshRefresh(resolved)) {
+            PersonalMemory.findCachedAnswer(service, resolved)?.let { cached ->
+                return RouteResult.Handled(cached)
+            }
+        }
+        return RouteResult.NotHandled
     }
 
     /**
@@ -93,7 +110,8 @@ class LocalCommandRouter {
         if (trimmed.isEmpty() || service == null) {
             return RouteResult.NotHandled
         }
-        val resolved = PersonalMemory.resolveAliases(service, trimmed)
+        val cleaned = stripPolitePrefix(trimmed)
+        val resolved = PersonalMemory.resolveAliases(service, cleaned)
         return handleMultiStepPreExecution(resolved, service)
     }
 
@@ -102,6 +120,9 @@ class LocalCommandRouter {
         service: AgentAccessibilityService
     ): RouteResult {
         val lower = command.lowercase().replace(Regex("\\s+"), " ")
+        handlePlayStoreSearch(command, service)?.let { return it }
+        handleOfflineInfo(lower, service)?.let { return it }
+
         val isMultiStep = lower.contains(" and ") || lower.contains(" then ") || lower.contains(",")
 
         if (!isMultiStep) {
@@ -111,18 +132,82 @@ class LocalCommandRouter {
         return RouteResult.NotHandled
     }
 
+    private fun handleRecallOrRepeat(
+        command: String,
+        context: Context
+    ): RouteResult? {
+        val lower = command.lowercase().replace(Regex("\\s+"), " ").trimEnd('.', '?', '!')
+
+        if (lower in REPEAT_ANSWER_PHRASES) {
+            val lastAnswer = PersonalMemory.getLastAnswer(context)
+            return if (!lastAnswer.isNullOrBlank()) {
+                RouteResult.Handled(lastAnswer)
+            } else {
+                RouteResult.Handled("I haven't answered anything yet.")
+            }
+        }
+
+        if (lower in LAST_USER_SAID_PHRASES) {
+            val lastQuery = PersonalMemory.getLastUserQuery(context)
+            val latestNote = PersonalMemory.loadNotes(context).firstOrNull()?.text
+            val recalled = latestNote ?: lastQuery
+            return if (!recalled.isNullOrBlank()) {
+                RouteResult.Handled("You said: $recalled.")
+            } else {
+                RouteResult.Handled("I don't have anything recorded from earlier yet.")
+            }
+        }
+
+        if (RECALL_QUERY_REGEX.containsMatchIn(lower)) {
+            val allNotes = PersonalMemory.loadNotes(context)
+            if (lower in LIST_NOTES_PHRASES) {
+                if (allNotes.isNotEmpty()) {
+                    val summary = allNotes.take(3).joinToString(". ") { it.text }
+                    return RouteResult.Handled("Here is what you saved: $summary.")
+                }
+            } else {
+                val matches = PersonalMemory.findRelevantNotes(context, command)
+                if (matches.isNotEmpty()) {
+                    return RouteResult.Handled("You noted: ${matches.first().text}.")
+                }
+            }
+        }
+        return null
+    }
+
     private fun handleRemember(
         original: String,
         context: Context
     ): RouteResult? {
-        val match = REMEMBER_REGEX.matchEntire(original) ?: return null
-        val key = match.groupValues[1].trim()
-        val value = match.groupValues[2].trim().trimEnd('.', '!', '?')
-        if (key.isEmpty() || value.isEmpty()) {
-            return null
+        val kvMatch = REMEMBER_REGEX.matchEntire(original)
+        if (kvMatch != null) {
+            val key = kvMatch.groupValues[1].trim()
+            val value = kvMatch.groupValues[2].trim().trimEnd('.', '!', '?')
+            if (key.isNotEmpty() && value.isNotEmpty()) {
+                PersonalMemory.remember(context, key, value)
+                return RouteResult.Handled("Got it, I'll remember that $key is $value.")
+            }
         }
-        PersonalMemory.remember(context, key, value)
-        return RouteResult.Handled("Got it, I'll remember that $key is $value.")
+
+        val noteMatch = REMEMBER_NOTE_REGEX.matchEntire(original)
+        if (noteMatch != null) {
+            val noteText = noteMatch.groupValues[1].trim().trimEnd('.', '!', '?')
+            if (noteText.length >= 3) {
+                PersonalMemory.saveNote(context, noteText)
+                return RouteResult.Handled("Got it, I saved that: $noteText.")
+            }
+        }
+
+        if (SCHEDULE_STATEMENT_REGEX.matchEntire(original.trim()) != null &&
+            !original.contains("alarm", ignoreCase = true) &&
+            !original.contains("open ", ignoreCase = true)
+        ) {
+            val cleanNote = original.trim().trimEnd('.', '!', '?')
+            PersonalMemory.saveNote(context, cleanNote)
+            return RouteResult.Handled("Got it, I'll remember: $cleanNote.")
+        }
+
+        return null
     }
 
     private suspend fun handleRoutine(
@@ -140,6 +225,76 @@ class LocalCommandRouter {
         return RouteResult.Handled("Ran routine: ${routine.triggerPhrase}.")
     }
 
+    private fun handleConversationalIdentity(
+        command: String,
+        context: Context
+    ): RouteResult? {
+        val normalized = command.trim()
+            .lowercase()
+            .replace(Regex("[,\\.!?;:]+"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (normalized.isEmpty()) return null
+
+        return when (normalized) {
+            in IDENTITY_PHRASES -> {
+                val assistantName = loadAssistantName(context)
+                RouteResult.Handled("I'm $assistantName, your personal Android voice assistant.")
+            }
+            in CAPABILITY_PHRASES -> {
+                RouteResult.Handled(
+                    "I can open apps, make calls, set alarms, control your screen, and handle multi-step tasks like Keep Notes or Khatabook by voice."
+                )
+            }
+            in LEARNED_SKILLS_PHRASES -> {
+                val count = SkillCache.loadSkills(context).size
+                RouteResult.Handled("I have learned $count workflows that I can replay instantly.")
+            }
+            in GREETING_PHRASES -> {
+                RouteResult.Handled("Hello! How can I help you?")
+            }
+            in GRATITUDE_PHRASES -> {
+                RouteResult.Handled("You're welcome!")
+            }
+            else -> null
+        }
+    }
+
+    private fun loadAssistantName(context: Context): String {
+        return try {
+            val rawWake = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_CUSTOM_WAKE_WORD, DEFAULT_WAKE_WORD)
+                .orEmpty()
+                .trim()
+            val stripped = rawWake
+                .replace(Regex("^(?:hey|ok|hi)\\s+", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val clean = stripped.ifEmpty { "Nova" }
+            clean.replaceFirstChar { ch ->
+                if (ch.isLowerCase()) ch.titlecase(Locale.getDefault()) else ch.toString()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read custom wake word name: ${e.message}")
+            "Nova"
+        }
+    }
+
+    private fun handlePlayStoreSearch(
+        original: String,
+        service: AgentAccessibilityService
+    ): RouteResult? {
+        val match = PLAY_STORE_SEARCH_REGEX.matchEntire(original.trim().trimEnd('.', '!', '?')) ?: return null
+        val query = match.groupValues[1].trim()
+        if (query.isEmpty()) return null
+        val opened = service.executeAction { openPlayStore(query) }
+        return if (opened) {
+            RouteResult.Handled("Searching Play Store for $query.")
+        } else {
+            RouteResult.NotHandled
+        }
+    }
+
     private fun handleLayer1(
         original: String,
         lower: String,
@@ -147,7 +302,6 @@ class LocalCommandRouter {
     ): RouteResult? {
         handleNavigationAndScreen(lower, service)?.let { return it }
         handleSettings(lower, service)?.let { return it }
-        handleOfflineInfo(lower, service)?.let { return it }
         handleMediaControls(lower, service)?.let { return it }
         handleDeepLinks(original, lower, service)?.let { return it }
         handleFlashlight(lower, service)?.let { return it }
@@ -226,7 +380,8 @@ class LocalCommandRouter {
         lower: String,
         context: Context
     ): RouteResult? {
-        when (lower) {
+        val cleanLower = lower.trimEnd('.', '?', '!')
+        when (cleanLower) {
             "what time is it", "current time", "what is the time", "tell me the time" -> {
                 val formatted = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
                 return RouteResult.Handled("It is $formatted.")
@@ -236,12 +391,43 @@ class LocalCommandRouter {
                 return RouteResult.Handled("Today is $formatted.")
             }
             "battery level", "battery percentage", "what is the battery level",
-            "what's the battery percentage", "what is my battery level", "check battery" -> {
+            "what's the battery percentage", "what is my battery level", "check battery",
+            "how much battery is left", "how much battery remaining" -> {
                 return readBatteryLevel(context)
             }
         }
 
-        return evaluateArithmetic(lower)
+        if (STORAGE_QUERY_REGEX.containsMatchIn(cleanLower) && !cleanLower.contains("settings")) {
+            return readDeviceStorage()
+        }
+
+        return evaluateArithmetic(cleanLower)
+    }
+
+    private fun readDeviceStorage(): RouteResult {
+        return try {
+            val stats = StatFs(Environment.getDataDirectory().path)
+            val totalBytes = stats.totalBytes
+            val freeBytes = stats.availableBytes
+            val usedBytes = (totalBytes - freeBytes).coerceAtLeast(0L)
+            if (totalBytes <= 0L) {
+                return RouteResult.NotHandled
+            }
+            val totalGb = formatGb(totalBytes)
+            val usedGb = formatGb(usedBytes)
+            val freeGb = formatGb(freeBytes)
+            RouteResult.Handled(
+                "You have $usedGb GB used out of $totalGb GB total storage, leaving $freeGb GB remaining."
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to read device storage", e)
+            RouteResult.NotHandled
+        }
+    }
+
+    private fun formatGb(bytes: Long): String {
+        val gb = bytes.toDouble() / (1000.0 * 1000.0 * 1000.0)
+        return BigDecimal.valueOf(gb).setScale(1, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString()
     }
 
     private fun readBatteryLevel(context: Context): RouteResult {
@@ -786,13 +972,123 @@ class LocalCommandRouter {
         }
     }
 
+    private fun stripPolitePrefix(raw: String): String {
+        var current = raw.trim()
+        while (true) {
+            val next = POLITE_PREFIX_REGEX.replaceFirst(current, "").trim()
+            if (next == current || next.isEmpty()) break
+            current = next
+        }
+        return current
+    }
+
+    private fun wantsFreshRefresh(command: String): Boolean {
+        val lower = command.lowercase()
+        return lower.contains("refresh") ||
+            lower.contains("update") ||
+            lower.contains("check again")
+    }
+
     companion object {
         private const val TAG = "VoiceAgent"
+        private const val PREFS_NAME = "voice_agent_prefs"
+        private const val KEY_CUSTOM_WAKE_WORD = "custom_wake_word"
+        private const val DEFAULT_WAKE_WORD = "hey nova"
         private const val APP_LAUNCH_SETTLE_MS = 1200L
         private const val ROUTINE_STEP_DELAY_MS = 250L
 
+        private val IDENTITY_PHRASES = setOf(
+            "who are you",
+            "what is your name",
+            "what's your name",
+            "whats your name",
+            "tell me your name",
+            "introduce yourself"
+        )
+        private val CAPABILITY_PHRASES = setOf(
+            "what can you do",
+            "what can you do for me",
+            "help",
+            "what do you do",
+            "how can you help",
+            "how can you help me"
+        )
+        private val LEARNED_SKILLS_PHRASES = setOf(
+            "what skills have you learned",
+            "show learned skills",
+            "how many skills have you learned",
+            "list learned skills",
+            "learned skills",
+            "my skills"
+        )
+        private val GREETING_PHRASES = setOf(
+            "hi",
+            "hello",
+            "hey",
+            "hi there",
+            "hello there",
+            "hey there",
+            "hey jarvis",
+            "ok jarvis"
+        )
+        private val GRATITUDE_PHRASES = setOf(
+            "thank you",
+            "thanks",
+            "thank u",
+            "thanks a lot",
+            "thank you very much"
+        )
+
+        fun isCacheableReadOnlyQuery(command: String): Boolean {
+            val lower = command.trim().lowercase()
+            if (lower.isEmpty()) return false
+            if (lower.contains(" and ") || lower.contains(" then ")) return false
+            if (STORAGE_QUERY_REGEX.containsMatchIn(lower)) return false
+            return READ_ONLY_QUERY_REGEX.containsMatchIn(lower)
+        }
+
+        private val POLITE_PREFIX_REGEX = Regex(
+            "^(?:hey\\s+jarvis|ok\\s+jarvis|jarvis|please|can\\s+you|could\\s+you|would\\s+you|tell\\s+me)\\b[,:\\s]*",
+            RegexOption.IGNORE_CASE
+        )
+
         private val REMEMBER_REGEX = Regex(
             "^(?:remember\\s+that|remember)\\s+(.+?)\\s+is\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        )
+        private val REMEMBER_NOTE_REGEX = Regex(
+            "^(?:remember\\s+(?:that|this)|note\\s+(?:that|this)|save\\s+(?:this\\s+)?note|don't\\s+forget(?:\\s+that)?|keep\\s+in\\s+mind(?:\\s+that)?)\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        )
+        private val SCHEDULE_STATEMENT_REGEX = Regex(
+            "^i\\s+(?:have|got)\\s+(?:a|an)\\s+(?:meeting|appointment|call|interview|exam|class|flight|train|doctor|dentist|session)\\b.+$",
+            RegexOption.IGNORE_CASE
+        )
+        private val RECALL_QUERY_REGEX = Regex(
+            "\\b(?:what\\s+do\\s+i\\s+have|do\\s+i\\s+have\\s+anything|what\\s+did\\s+i\\s+tell|what\\s+did\\s+i\\s+ask\\s+you\\s+to\\s+remember|what\\s+did\\s+you\\s+remember|my\\s+notes|my\\s+reminders|my\\s+schedule)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        private val LIST_NOTES_PHRASES = setOf(
+            "my notes", "what are my notes", "my reminders", "what are my reminders",
+            "my schedule", "what is my schedule", "what did i ask you to remember"
+        )
+        private val REPEAT_ANSWER_PHRASES = setOf(
+            "repeat that", "say that again", "what did you say", "repeat your answer", "repeat last answer"
+        )
+        private val LAST_USER_SAID_PHRASES = setOf(
+            "what did i say", "what did i just say", "what did i tell you", "repeat what i said"
+        )
+
+        private val STORAGE_QUERY_REGEX = Regex(
+            "\\b(?:storage|space\\s+(?:left|remaining|free|filled|used)|free\\s+space|remaining\\s+space)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        private val READ_ONLY_QUERY_REGEX = Regex(
+            "^(?:what|how\\s+much|how\\s+many|when|who|where|check|is\\s+there|do\\s+i)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        private val PLAY_STORE_SEARCH_REGEX = Regex(
+            "^(?:in\\s+play\\s+store\\s+search(?:\\s+for)?|search\\s+(?:google\\s+)?play\\s+store\\s+for|open\\s+(?:google\\s+)?play\\s+store\\s+and\\s+search(?:\\s+for)?|play\\s+store\\s+search(?:\\s+for)?|find\\s+on\\s+play\\s+store)\\s+(.+)$",
             RegexOption.IGNORE_CASE
         )
 
@@ -814,8 +1110,13 @@ class LocalCommandRouter {
         private val TIMER_REGEX = Regex(
             "^(?:set\\s+(?:a\\s+)?timer(?:\\s+for)?|timer(?:\\s+for)?)\\s+(\\d+)\\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)$"
         )
-        private val DIAL_REGEX = Regex("^(?:call|dial)\\s+([+\\d][\\d\\s\\-()]{2,})$")
-        private val CALL_NAME_REGEX = Regex("^(?:call|dial)\\s+(.+)$", RegexOption.IGNORE_CASE)
+        private val DIAL_REGEX = Regex(
+            "^(?:call|dial|make\\s+(?:a\\s+)?call\\s+to|call\\s+to|phone|ring)\\s+([+\\d][\\d\\s\\-()]{2,})$"
+        )
+        private val CALL_NAME_REGEX = Regex(
+            "^(?:call|dial|make\\s+(?:a\\s+)?call\\s+to|call\\s+to|phone|ring)\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        )
         private val OPEN_APP_REGEX = Regex("^(?:open|launch)\\s+(.+)$", RegexOption.IGNORE_CASE)
         private val TAP_REGEX = Regex("^(?:tap|click|press)\\s+(.+)$", RegexOption.IGNORE_CASE)
         private val TYPE_REGEX = Regex("^(?:type|write)\\s+(.+)$", RegexOption.IGNORE_CASE)

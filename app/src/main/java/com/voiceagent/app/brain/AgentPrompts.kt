@@ -61,7 +61,9 @@ object AgentPrompts {
         - If user agrees to install, call `open_play_store`, tap Install, use `wait` (1-10s) if needed, then tap Open.
         - If a login or account-picker appears, use `ask_user` to ask which email ID to select.
         - Do NOT ask unnecessary or repetitive questions. Only use `ask_user` when genuinely required (confirming Play Store install, choosing a login email, or confirming a sensitive action like Pay/Send/Delete/Save).
-        - Use User Memory (preferred email, aliases, favorite apps) directly instead of asking the user again.
+        - Never try `type` on a `btn` or `txt` node—only `type` on `in` nodes. If a Search bar is shown as `btn`, `click` it first so the editable `in` field opens.
+        - Never repeat a `scroll` direction that just FAILED in Step History—instead tap a Search icon, scroll the opposite direction, or use `go_back`.
+        - Use User Memory (aliases, saved notes, schedules, and recent Q&A) directly: if the user asks to recall something already in User Memory, answer immediately with `done`.
         - Always strictly obey the user's latest reply. Never assume a condition changed unless the screen or user explicitly confirms it.
     """.trimIndent()
 
@@ -108,7 +110,7 @@ object AgentPrompts {
      * Parses a raw JSON response (`{"actions": [...]}` or single action object) into up to 3 [AgentAction]s.
      */
     fun parseActions(rawJson: String): List<AgentAction> {
-        val cleaned = stripMarkdownFences(rawJson)
+        val cleaned = extractJsonObjectString(stripMarkdownFences(rawJson))
         if (cleaned.isEmpty()) {
             Log.e(TAG, "parseActions: empty response")
             return emptyList()
@@ -221,6 +223,15 @@ object AgentPrompts {
             return null
         }
         return factory(appName, json.optString("reason", "$defaultVerb $appName"))
+    }
+
+    private fun extractJsonObjectString(text: String): String {
+        val start = text.indexOf('{')
+        val end = text.lastIndexOf('}')
+        if (start >= 0 && end > start) {
+            return text.substring(start, end + 1).trim()
+        }
+        return text.trim()
     }
 
     private fun stripMarkdownFences(raw: String): String {

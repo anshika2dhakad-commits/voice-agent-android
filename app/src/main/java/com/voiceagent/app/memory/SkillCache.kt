@@ -32,11 +32,25 @@ data class LearnedSkill(
 
 /**
  * Result of matching a user command against a saved [LearnedSkill].
+ * Supports multiple variables (`{var1}`, `{var2}`, ...).
  */
 data class SkillMatch(
     val skill: LearnedSkill,
-    val extractedVar1: String
-)
+    val variables: Map<String, String> = emptyMap(),
+    val extractedVar1: String = variables["{var1}"].orEmpty()
+) {
+    /**
+     * Replaces every saved placeholder (`{var1}`, `{var2}`, ...) in [template] with its extracted value.
+     */
+    fun resolveTemplate(template: String): String {
+        if (template.isEmpty() || variables.isEmpty()) return template
+        var resolved = template
+        for ((placeholder, value) in variables) {
+            resolved = resolved.replace(placeholder, value)
+        }
+        return resolved
+    }
+}
 
 /**
  * Lightweight JSON store (`filesDir/learned_skills.json`) for compile-once, replay-forever skills.
@@ -45,7 +59,6 @@ object SkillCache {
 
     private const val TAG = "VoiceAgent"
     private const val FILE_NAME = "learned_skills.json"
-    private const val VAR_PLACEHOLDER = "{var1}"
 
     private val lock = Any()
     private val _skillsFlow = MutableStateFlow<List<LearnedSkill>>(emptyList())
@@ -75,27 +88,38 @@ object SkillCache {
     }
 
     /**
-     * Finds a saved [LearnedSkill] matching [command] and extracts `{var1}` if present.
+     * Finds a saved [LearnedSkill] matching [command] (tolerating punctuation & filler words)
+     * and extracts `{var1}`, `{var2}`, ... if present.
      */
     fun findMatch(context: Context, command: String): SkillMatch? {
-        val trimmed = command.trim()
-        if (trimmed.isEmpty()) return null
+        val normalizedCmd = normalizeCommand(command)
+        if (normalizedCmd.isEmpty()) return null
 
-        val normalizedCommand = normalizeCommand(trimmed)
         val skills = loadSkills(context)
         var bestMatch: SkillMatch? = null
+        var bestScore = -1
 
         for (skill in skills) {
-            if (!skill.pattern.contains(VAR_PLACEHOLDER)) {
-                if (normalizedCommand == skill.pattern) {
-                    return SkillMatch(skill = skill, extractedVar1 = "")
+            val placeholders = PLACEHOLDER_REGEX.findAll(skill.pattern).map { it.value }.toList()
+            if (placeholders.isEmpty()) {
+                val cleanPattern = stripFillerWords(normalizeCommand(skill.pattern))
+                val cleanCommand = stripFillerWords(normalizedCmd)
+                if (cleanPattern.isNotEmpty() && cleanPattern == cleanCommand) {
+                    val score = cleanPattern.length + 100
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestMatch = SkillMatch(skill = skill, variables = emptyMap())
+                    }
                 }
                 continue
             }
 
-            val varValue = extractVariableValue(skill.pattern, trimmed) ?: continue
-            if (bestMatch == null || skill.pattern.length > bestMatch.skill.pattern.length) {
-                bestMatch = SkillMatch(skill = skill, extractedVar1 = varValue)
+            val extractedVars = extractVariables(skill.pattern, placeholders, normalizedCmd) ?: continue
+            val staticLength = PLACEHOLDER_REGEX.replace(skill.pattern, "").trim().length
+            val score = staticLength + placeholders.size
+            if (score > bestScore) {
+                bestScore = score
+                bestMatch = SkillMatch(skill = skill, variables = extractedVars)
             }
         }
 
@@ -103,7 +127,7 @@ object SkillCache {
     }
 
     /**
-     * Compiles and persists a [LearnedSkill] from [goal] and [steps] (requires >= 2 steps).
+     * Compiles and persists a multi-variable [LearnedSkill] from [goal] and [steps] (requires >= 2 steps).
      */
     fun learnFromExecution(
         context: Context,
@@ -114,36 +138,62 @@ object SkillCache {
             return null
         }
 
-        val trimmedGoal = goal.trim()
-        if (trimmedGoal.isEmpty()) {
+        val normalizedGoal = normalizeCommand(goal)
+        if (normalizedGoal.isEmpty()) {
             return null
         }
 
-        var parameterized = false
-        var pattern = normalizeCommand(trimmedGoal)
-        val normalizedSteps = steps.map { step ->
-            if (!parameterized && step.action == ACTION_TYPE_INPUT && step.valueTemplate.isNotBlank()) {
-                val normalizedTyped = normalizeCommand(step.valueTemplate)
-                if (normalizedTyped.isNotEmpty() && pattern.contains(normalizedTyped)) {
-                    pattern = replaceFirstWordMatch(pattern, normalizedTyped, VAR_PLACEHOLDER)
-                    parameterized = true
-                    step.copy(valueTemplate = VAR_PLACEHOLDER)
-                } else {
-                    step
-                }
-            } else {
-                step
-            }
+        val appName = steps
+            .firstOrNull { it.action == ACTION_OPEN_APP }
+            ?.targetLabel
+            .orEmpty()
+        val normalizedAppName = normalizeCommand(appName)
+
+        // Gather distinct variable values (typed inputs or non-generic clicked targets) appearing in the goal.
+        val candidateValues = collectCandidateVariables(steps, normalizedGoal, normalizedAppName)
+        val matchedSpans = findNonOverlappingGoalSpans(normalizedGoal, candidateValues)
+
+        val valueToPlaceholder = linkedMapOf<String, String>()
+        val finalSpans = mutableListOf<GoalVariableSpan>()
+        matchedSpans.forEachIndexed { index, span ->
+            val placeholder = "{var${index + 1}}"
+            valueToPlaceholder[span.normalizedValue] = placeholder
+            finalSpans.add(span.copy(placeholder = placeholder))
         }
 
+        // Replace spans right-to-left so character indices stay valid.
+        val patternBuilder = StringBuilder(normalizedGoal)
+        for (span in finalSpans.sortedByDescending { it.start }) {
+            patternBuilder.replace(span.start, span.end, span.placeholder)
+        }
+        val pattern = patternBuilder.toString().replace(WHITESPACE_REGEX, " ").trim()
         if (pattern.isBlank()) {
             return null
         }
 
-        val appName = normalizedSteps
-            .firstOrNull { it.action == ACTION_OPEN_APP }
-            ?.targetLabel
-            .orEmpty()
+        val normalizedSteps = steps.map { step ->
+            when (step.action) {
+                ACTION_TYPE_INPUT -> {
+                    val normTyped = normalizeCommand(step.valueTemplate)
+                    val placeholder = valueToPlaceholder[normTyped]
+                    if (placeholder != null) {
+                        step.copy(valueTemplate = placeholder)
+                    } else {
+                        step
+                    }
+                }
+                ACTION_CLICK_LABEL -> {
+                    val normClicked = normalizeCommand(step.targetLabel)
+                    val placeholder = valueToPlaceholder[normClicked]
+                    if (placeholder != null) {
+                        step.copy(targetLabel = placeholder)
+                    } else {
+                        step
+                    }
+                }
+                else -> step
+            }
+        }
 
         return synchronized(lock) {
             val existing = loadSkills(context).toMutableList()
@@ -194,42 +244,197 @@ object SkillCache {
         }
     }
 
-    private fun extractVariableValue(pattern: String, originalCommand: String): String? {
-        val parts = pattern.split(VAR_PLACEHOLDER, limit = 2)
-        if (parts.size != 2) return null
+    private data class GoalVariableSpan(
+        val normalizedValue: String,
+        val start: Int,
+        val end: Int,
+        val placeholder: String = ""
+    )
 
-        val prefixWords = parts[0].trim().split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
-        val suffixWords = parts[1].trim().split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
-
-        val prefixRegex = if (prefixWords.isEmpty()) {
-            ""
-        } else {
-            prefixWords.joinToString("[\\s,]+") { Regex.escape(it) } + "[\\s,]+"
+    private fun collectCandidateVariables(
+        steps: List<SkillStep>,
+        normalizedGoal: String,
+        normalizedAppName: String
+    ): List<String> {
+        val unique = linkedSetOf<String>()
+        for (step in steps) {
+            when (step.action) {
+                ACTION_TYPE_INPUT -> {
+                    val candidate = normalizeCommand(step.valueTemplate)
+                    if (isValidVariableCandidate(candidate, normalizedGoal, normalizedAppName, allowShortWord = true)) {
+                        unique.add(candidate)
+                    }
+                }
+                ACTION_CLICK_LABEL -> {
+                    val candidate = normalizeCommand(step.targetLabel)
+                    if (candidate !in GENERIC_UI_LABELS &&
+                        isValidVariableCandidate(candidate, normalizedGoal, normalizedAppName, allowShortWord = false)
+                    ) {
+                        unique.add(candidate)
+                    }
+                }
+            }
         }
-        val suffixRegex = if (suffixWords.isEmpty()) {
-            ""
-        } else {
-            "[\\s,]+" + suffixWords.joinToString("[\\s,]+") { Regex.escape(it) }
-        }
-
-        val fullRegex = Regex(
-            "^$prefixRegex(.+?)$suffixRegex[.!?]*$",
-            RegexOption.IGNORE_CASE
-        )
-        val match = fullRegex.matchEntire(originalCommand.trim()) ?: return null
-        return match.groupValues[1].trim().takeIf { it.isNotEmpty() }
+        return unique.toList()
     }
 
-    private fun replaceFirstWordMatch(text: String, target: String, replacement: String): String {
-        val idx = text.indexOf(target)
-        if (idx < 0) return text
-        return text.substring(0, idx) + replacement + text.substring(idx + target.length)
+    private fun isValidVariableCandidate(
+        candidate: String,
+        normalizedGoal: String,
+        normalizedAppName: String,
+        allowShortWord: Boolean
+    ): Boolean {
+        if (candidate.isEmpty()) return false
+        if (candidate == normalizedAppName) return false
+        if (candidate in FILLER_WORDS) return false
+        val isDigits = candidate.all { it.isDigit() }
+        if (!isDigits && !allowShortWord && candidate.length < 2) return false
+        if (!isDigits && candidate.length < 2) return false
+        return findWholePhraseRange(normalizedGoal, candidate) != null
+    }
+
+    private fun findNonOverlappingGoalSpans(
+        normalizedGoal: String,
+        candidates: List<String>
+    ): List<GoalVariableSpan> {
+        val rawMatches = mutableListOf<GoalVariableSpan>()
+        for (candidate in candidates) {
+            val range = findWholePhraseRange(normalizedGoal, candidate) ?: continue
+            rawMatches.add(
+                GoalVariableSpan(
+                    normalizedValue = candidate,
+                    start = range.first,
+                    end = range.last + 1
+                )
+            )
+        }
+
+        // Order left-to-right by appearance in the user's command; prefer longer match on tie.
+        val sorted = rawMatches.sortedWith(
+            compareBy<GoalVariableSpan>({ it.start }, { -(it.end - it.start) })
+        )
+
+        val accepted = mutableListOf<GoalVariableSpan>()
+        var lastEnd = -1
+        for (span in sorted) {
+            if (span.start >= lastEnd) {
+                accepted.add(span)
+                lastEnd = span.end
+            }
+        }
+        return accepted
+    }
+
+    private fun findWholePhraseRange(haystack: String, needle: String): IntRange? {
+        val regex = Regex("(?:^|\\s)(${Regex.escape(needle)})(?=\\s|$)")
+        val match = regex.find(haystack) ?: return null
+        val group = match.groups[1] ?: return null
+        return group.range
+    }
+
+    private fun extractVariables(
+        pattern: String,
+        placeholders: List<String>,
+        normalizedCommand: String
+    ): Map<String, String>? {
+        val staticSegments = pattern.split(PLACEHOLDER_REGEX)
+        if (staticSegments.size != placeholders.size + 1) {
+            return null
+        }
+
+        val regexBuilder = StringBuilder("^")
+        regexBuilder.append(OPTIONAL_FILLER_PREFIX_REGEX)
+
+        for (i in placeholders.indices) {
+            val segRegex = buildFlexibleStaticRegex(staticSegments[i])
+            if (segRegex.isNotEmpty()) {
+                regexBuilder.append(segRegex)
+                regexBuilder.append("(?:\\s+|\\b)")
+                regexBuilder.append(OPTIONAL_FILLER_PREFIX_REGEX)
+            }
+            regexBuilder.append("(.+?)")
+            if (i < placeholders.lastIndex || staticSegments[i + 1].trim().isNotEmpty()) {
+                regexBuilder.append("(?:\\s+(?:please|kindly|rupees|rupee|rs|inr))*\\s+")
+            } else {
+                regexBuilder.append("(?:\\s+(?:please|kindly|rupees|rupee|rs|inr))*")
+            }
+        }
+
+        val tailRegex = buildFlexibleStaticRegex(staticSegments.last())
+        if (tailRegex.isNotEmpty()) {
+            regexBuilder.append(tailRegex)
+        }
+        regexBuilder.append(OPTIONAL_FILLER_SUFFIX_REGEX)
+        regexBuilder.append("$")
+
+        val compiled = try {
+            Regex(regexBuilder.toString(), RegexOption.IGNORE_CASE)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to compile skill regex for pattern '$pattern'", e)
+            return null
+        }
+
+        val match = compiled.matchEntire(normalizedCommand) ?: return null
+        val extracted = linkedMapOf<String, String>()
+        for (i in placeholders.indices) {
+            val rawVal = match.groupValues.getOrNull(i + 1)?.trim().orEmpty()
+            val cleanedVal = cleanCapturedVariable(rawVal)
+            if (cleanedVal.isEmpty()) return null
+            extracted[placeholders[i]] = cleanedVal
+        }
+        return extracted
+    }
+
+    private fun buildFlexibleStaticRegex(segment: String): String {
+        val words = normalizeCommand(segment)
+            .split(WHITESPACE_REGEX)
+            .filter { it.isNotEmpty() }
+        if (words.isEmpty()) return ""
+
+        val mandatory = words.filter { it !in FILLER_WORDS }
+        if (mandatory.isEmpty()) {
+            return "(?:" + words.joinToString("\\s+") { Regex.escape(it) } + ")?"
+        }
+
+        val parts = mutableListOf<String>()
+        for (word in words) {
+            val escaped = Regex.escape(word)
+            if (word in FILLER_WORDS) {
+                if (parts.isNotEmpty()) {
+                    parts.add("(?:\\s+$escaped)?")
+                } else {
+                    parts.add("(?:$escaped\\s+)?")
+                }
+            } else {
+                if (parts.isNotEmpty()) {
+                    parts.add("\\s+")
+                }
+                parts.add(escaped)
+            }
+        }
+        return parts.joinToString("")
+            .replace("\\s+(?:\\s+", "(?:\\s+")
+    }
+
+    private fun cleanCapturedVariable(raw: String): String {
+        val words = raw.trim().split(WHITESPACE_REGEX).filter { it.isNotEmpty() }.toMutableList()
+        while (words.isNotEmpty() && words.last() in TRAILING_UNIT_WORDS) {
+            words.removeAt(words.lastIndex)
+        }
+        return words.joinToString(" ").trim()
+    }
+
+    private fun stripFillerWords(normalized: String): String {
+        return normalized
+            .split(WHITESPACE_REGEX)
+            .filter { it.isNotEmpty() && it !in FILLER_WORDS }
+            .joinToString(" ")
     }
 
     private fun normalizeCommand(raw: String): String {
         return raw.trim()
             .lowercase()
-            .replace(Regex("[,\\.!?;:]+"), " ")
+            .replace(Regex("[,\\.!?;:\"'₹]+"), " ")
             .replace(WHITESPACE_REGEX, " ")
             .trim()
     }
@@ -305,4 +510,22 @@ object SkillCache {
     const val ACTION_SCROLL = "scroll"
 
     private val WHITESPACE_REGEX = Regex("\\s+")
+    private val PLACEHOLDER_REGEX = Regex("\\{var\\d+\\}")
+    private const val OPTIONAL_FILLER_PREFIX_REGEX =
+        "(?:(?:please|kindly|just|for|the|a|an|rupees|rupee|rs|inr)\\s+)*"
+    private const val OPTIONAL_FILLER_SUFFIX_REGEX =
+        "(?:\\s+(?:please|kindly|rupees|rupee|rs|inr))*"
+
+    private val FILLER_WORDS = setOf(
+        "please", "kindly", "just", "rupees", "rupee", "rs", "inr", "for", "the", "a", "an"
+    )
+    private val TRAILING_UNIT_WORDS = setOf(
+        "please", "kindly", "rupees", "rupee", "rs", "inr"
+    )
+    private val GENERIC_UI_LABELS = setOf(
+        "save", "send", "pay", "delete", "confirm", "cancel", "ok", "next", "done",
+        "search", "add", "new", "create", "note", "notes", "back", "close", "open",
+        "edit", "select", "continue", "allow", "yes", "no", "skip", "submit", "apply",
+        "you gave", "you got", "add customer", "new note", "save note"
+    )
 }

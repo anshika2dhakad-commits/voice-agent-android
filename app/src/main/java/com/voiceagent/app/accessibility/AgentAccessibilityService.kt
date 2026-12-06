@@ -5,6 +5,8 @@ import android.content.Intent
 import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.voiceagent.app.safety.SafetyGuard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -86,11 +88,33 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Returns the foreground window root node, falling back to active/focused application windows
+     * during transient activity transitions when [rootInActiveWindow] is briefly null.
+     */
+    fun getActiveRootSafe(): AccessibilityNodeInfo? {
+        return try {
+            rootInActiveWindow ?: windows
+                ?.firstOrNull { window ->
+                    window.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                        (window.isActive || window.isFocused) &&
+                        window.root != null
+                }
+                ?.root
+                ?: windows?.firstOrNull { window ->
+                    window.type == AccessibilityWindowInfo.TYPE_APPLICATION && window.root != null
+                }?.root
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to read active root window", e)
+            null
+        }
+    }
+
+    /**
      * Returns the foreground window package name, or null if unavailable.
      */
     fun getForegroundPackage(): String? {
         return try {
-            rootInActiveWindow?.packageName?.toString()
+            getActiveRootSafe()?.packageName?.toString()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to read foreground package", e)
             null
@@ -129,7 +153,7 @@ class AgentAccessibilityService : AccessibilityService() {
      */
     fun captureCompactScreen(): String {
         return try {
-            val root = rootInActiveWindow
+            val root = getActiveRootSafe()
             if (root == null) {
                 uiTreeParser.clear()
                 clearLiveSnapshot()
@@ -164,7 +188,7 @@ class AgentAccessibilityService : AccessibilityService() {
      */
     fun captureScreenJson(): String {
         return try {
-            val root = rootInActiveWindow
+            val root = getActiveRootSafe()
             if (root == null) {
                 uiTreeParser.clear()
                 Log.w(TAG, "captureScreenJson: rootInActiveWindow is null")
@@ -198,7 +222,7 @@ class AgentAccessibilityService : AccessibilityService() {
 
     private fun refreshLiveCache() {
         try {
-            val root = rootInActiveWindow
+            val root = getActiveRootSafe()
             if (root == null) {
                 clearLiveSnapshot()
                 return

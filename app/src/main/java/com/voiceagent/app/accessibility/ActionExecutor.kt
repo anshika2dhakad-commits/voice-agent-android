@@ -136,7 +136,7 @@ class ActionExecutor(
      */
     fun isForegroundPackage(packageName: String): Boolean {
         return try {
-            service.rootInActiveWindow?.packageName?.toString() == packageName
+            service.getActiveRootSafe()?.packageName?.toString() == packageName
         } catch (e: Exception) {
             Log.e(TAG, "Failed to check foreground package", e)
             false
@@ -256,7 +256,7 @@ class ActionExecutor(
      * from the current window and clicks it.
      */
     fun clickEnabledButtonByText(targets: Set<String>): Boolean {
-        val root = service.rootInActiveWindow ?: return false
+        val root = service.getActiveRootSafe() ?: return false
         val normalizedTargets = targets.map { it.trim().lowercase() }.toSet()
         return try {
             val match = findEnabledNodeByExactText(root, normalizedTargets, depth = 0) ?: return false
@@ -282,7 +282,7 @@ class ActionExecutor(
         }
 
         return try {
-            val target = findClickableTarget(node)
+            val target = findClickableTarget(node) ?: findClickableDescendant(node, depth = 0)
             if (target == null) {
                 Log.w(TAG, "clickById: no clickable target for node $id")
                 false
@@ -323,7 +323,7 @@ class ActionExecutor(
      * Scrolls the first visible scrollable container in [direction] ("down"/"forward" or "up"/"backward").
      */
     fun scroll(direction: String): Boolean {
-        val root = service.rootInActiveWindow
+        val root = service.getActiveRootSafe()
         if (root == null) {
             Log.w(TAG, "scroll: rootInActiveWindow is null")
             return false
@@ -405,7 +405,7 @@ class ActionExecutor(
      * Clears text in the currently focused editable field or the first visible input field.
      */
     fun clearFocusedOrFirstInputText(): Boolean {
-        val root = service.rootInActiveWindow ?: return false
+        val root = service.getActiveRootSafe() ?: return false
         if (SafetyGuard.isBlockedPackage(root.packageName?.toString())) {
             Log.w(TAG, "clearFocusedOrFirstInputText blocked on sensitive package: ${root.packageName}")
             return false
@@ -490,6 +490,21 @@ class ActionExecutor(
             }
             current = current.parent
             hops++
+        }
+        return null
+    }
+
+    private fun findClickableDescendant(node: AccessibilityNodeInfo, depth: Int): AccessibilityNodeInfo? {
+        if (depth > 2) return null
+        if (node.isVisibleToUser && node.isClickable) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val match = findClickableDescendant(child, depth + 1)
+            if (match != null) {
+                return match
+            }
         }
         return null
     }

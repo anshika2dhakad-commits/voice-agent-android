@@ -17,6 +17,7 @@ import android.speech.tts.Voice
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,6 +55,8 @@ class VoiceManager(context: Context) {
     private val _ttsStatusSummary = MutableStateFlow("Checking installed TTS voices...")
     val ttsStatusSummary: StateFlow<String> = _ttsStatusSummary.asStateFlow()
 
+    private val fastSttManager = FastSttManager(appContext)
+    private var fastSttJob: Job? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var textToSpeech: TextToSpeech? = null
     private var isTtsReady = false
@@ -508,7 +511,9 @@ class VoiceManager(context: Context) {
     }
 
     /**
-     * Starts listening with Android [SpeechRecognizer] (en-IN) on [Dispatchers.Main].
+     * Starts listening via [FastSttManager] (Groq Whisper Turbo -> Whisper -> Gemini Audio) when
+     * enabled and online with a configured API key, falling back automatically to Android
+     * [SpeechRecognizer] (Tier 4).
      */
     fun startListening(
         onResult: (String) -> Unit,
@@ -519,32 +524,74 @@ class VoiceManager(context: Context) {
             stopSpeakingInternal()
             stopListeningInternal()
 
-            if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
-                Log.e(TAG, "Speech recognition service is not available on this device")
-                onError("Speech recognition unavailable")
+            val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val fastSttEnabled = prefs.getBoolean(KEY_FAST_CLOUD_STT, true)
+            val groqKey = prefs.getString(KEY_GROQ_API_KEY, "").orEmpty().trim()
+            val geminiKey = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty().trim()
+            val hasCloudKey = groqKey.isNotEmpty() || geminiKey.isNotEmpty()
+
+            if (fastSttEnabled && hasCloudKey && isDeviceOnline(appContext)) {
+                fastSttJob = mainScope.launch {
+                    when (val result = fastSttManager.listenAndTranscribe(groqKey, geminiKey)) {
+                        is FastSttResult.Success -> {
+                            if (!isDestroyed) {
+                                onResult(result.text)
+                            }
+                        }
+                        is FastSttResult.NoSpeech -> {
+                            if (!isDestroyed) {
+                                onError(result.reason)
+                            }
+                        }
+                        FastSttResult.Cancelled -> Unit
+                        is FastSttResult.CloudFailed -> {
+                            Log.w(
+                                TAG,
+                                "FastStt cloud tiers failed (${result.reason}); falling back to Android SpeechRecognizer"
+                            )
+                            if (!isDestroyed) {
+                                startAndroidSpeechRecognizer(onResult, onError)
+                            }
+                        }
+                    }
+                }
                 return@launch
             }
 
-            activeOnResult = onResult
-            activeOnError = onError
+            startAndroidSpeechRecognizer(onResult, onError)
+        }
+    }
 
-            try {
-                val recognizer = getOrCreateRecognizer()
-                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, LOCALE_EN_IN)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, LOCALE_EN_IN)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-                }
-                recognizer.startListening(intent)
-                Log.d(TAG, "SpeechRecognizer started listening (en-IN)")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to start SpeechRecognizer", e)
-                val errCb = activeOnError
-                clearRecognizerCallbacks()
-                errCb?.invoke("Failed to start microphone")
+    private fun startAndroidSpeechRecognizer(
+        onResult: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (isDestroyed) return
+        if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+            Log.e(TAG, "Speech recognition service is not available on this device")
+            onError("Speech recognition unavailable")
+            return
+        }
+
+        activeOnResult = onResult
+        activeOnError = onError
+
+        try {
+            val recognizer = getOrCreateRecognizer()
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, LOCALE_EN_IN)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, LOCALE_EN_IN)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
             }
+            recognizer.startListening(intent)
+            Log.d(TAG, "SpeechRecognizer started listening (en-IN)")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start SpeechRecognizer", e)
+            val errCb = activeOnError
+            clearRecognizerCallbacks()
+            errCb?.invoke("Failed to start microphone")
         }
     }
 
@@ -578,6 +625,9 @@ class VoiceManager(context: Context) {
     }
 
     private fun stopListeningInternal() {
+        fastSttJob?.cancel()
+        fastSttJob = null
+        fastSttManager.cancelRecording()
         clearRecognizerCallbacks()
         try {
             speechRecognizer?.cancel()
@@ -681,6 +731,9 @@ class VoiceManager(context: Context) {
         private const val PREVIEW_PHRASE_HI = "Namaste, main Jarvis hoon, aapka voice assistant."
         private const val PREFS_NAME = "voice_agent_prefs"
         private const val KEY_SELECTED_VOICE = "selected_voice_name"
+        private const val KEY_GEMINI_API_KEY = "gemini_api_key"
+        private const val KEY_GROQ_API_KEY = "groq_api_key"
+        private const val KEY_FAST_CLOUD_STT = "fast_cloud_stt_enabled"
 
         private val EN_IN_FEMALE_TOKENS = listOf("ena", "enc", "ahp", "cxx", "female")
         private val EN_IN_MALE_TOKENS = listOf("end", "ene", "male")

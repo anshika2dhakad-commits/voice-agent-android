@@ -127,6 +127,9 @@ private fun VoiceAgentScreen(agentController: AgentController) {
     var wakeWordEnabled by remember {
         mutableStateOf(prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false))
     }
+    var fastCloudSttEnabled by remember {
+        mutableStateOf(prefs.getBoolean(KEY_FAST_CLOUD_STT, true))
+    }
     var selectedVoiceName by remember { mutableStateOf(VoiceManager.getSavedVoiceName(context)) }
     var selectedSlotId by remember { mutableStateOf("") }
     var voiceMenuExpanded by remember { mutableStateOf(false) }
@@ -506,6 +509,39 @@ private fun VoiceAgentScreen(agentController: AgentController) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
             else -> Unit
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Fast Cloud STT (Whisper Turbo)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = when {
+                        !fastCloudSttEnabled ->
+                            "Using Android built-in SpeechRecognizer only"
+                        groqApiKey.isNotBlank() || apiKey.isNotBlank() ->
+                            "500ms silence stop -> Groq Whisper Turbo -> Gemini -> Android"
+                        else ->
+                            "Add a Groq or Gemini key below (Android STT used until set)"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = fastCloudSttEnabled,
+                onCheckedChange = { checked ->
+                    fastCloudSttEnabled = checked
+                    prefs.edit().putBoolean(KEY_FAST_CLOUD_STT, checked).apply()
+                }
+            )
         }
 
         HorizontalDivider()
@@ -1104,4 +1140,5 @@ private const val KEY_GROQ_API_KEY = "groq_api_key"
 private const val KEY_SHOW_FLOATING_ICON = "show_floating_icon"
 private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
 private const val KEY_CUSTOM_WAKE_WORD = "custom_wake_word"
+private const val KEY_FAST_CLOUD_STT = "fast_cloud_stt_enabled"
 private const val DEFAULT_WAKE_WORD = "hey nova"
