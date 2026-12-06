@@ -67,6 +67,7 @@ class AgentController(
 
     private val stepHistory = mutableListOf<String>()
     private val recordedSkillSteps = mutableListOf<SkillStep>()
+    private val failedActionsForScreen = mutableSetOf<String>()
 
     private var currentApiKey: String = ""
     private var currentGroqApiKey: String = ""
@@ -74,6 +75,8 @@ class AgentController(
     private var originalGoalForLearning: String = ""
     private var lastAskedQuestion: String = ""
     private var stepsExecutedInTask: Int = 0
+    private var failedStepsInTask: Int = 0
+    private var currentScreenHash: Int = 0
     private var confirmedNodeId: Int? = null
     private var isReplayingSkill: Boolean = false
     private var pendingConfirmClick: PendingClick? = null
@@ -306,7 +309,10 @@ class AgentController(
     private fun resetTaskState() {
         stepHistory.clear()
         recordedSkillSteps.clear()
+        failedActionsForScreen.clear()
         stepsExecutedInTask = 0
+        failedStepsInTask = 0
+        currentScreenHash = 0
         lastAskedQuestion = ""
         originalGoalForLearning = ""
         confirmedNodeId = null
@@ -654,6 +660,12 @@ class AgentController(
                     sameScreenCount = 1
                 }
 
+                val screenHash = compactScreen.hashCode()
+                if (screenHash != currentScreenHash) {
+                    currentScreenHash = screenHash
+                    failedActionsForScreen.clear()
+                }
+
                 val isStuck = sameScreenCount >= 2
                 val modelsToUse = if (isStuck) {
                     appendLog("Step $step/$MAX_STEPS: Screen unchanged for 2 steps -> escalating to gemini-3.8-flash")
@@ -662,19 +674,30 @@ class AgentController(
                     GeminiClient.DEFAULT_FALLBACK_MODELS
                 }
 
-                val extraHint = if (isStuck) {
+                val failedReminder = if (failedActionsForScreen.isNotEmpty()) {
+                    "Already failed on this screen (do NOT repeat): ${failedActionsForScreen.joinToString(", ")}."
+                } else {
+                    ""
+                }
+                val stuckHint = if (isStuck) {
                     "The previous action did not change the screen (UI unchanged for 2 consecutive steps). Try a different element, scroll, wait, or ask_user."
                 } else {
-                    null
+                    ""
                 }
+                val extraHint = listOf(stuckHint, failedReminder)
+                    .filter { it.isNotEmpty() }
+                    .joinToString(" ")
+                    .ifEmpty { null }
 
+                val recentNotes = PersonalMemory.getRecentNotes(service, limit = 5).map { it.text }
                 val memorySummary = PersonalMemory.buildPromptSummary(service)
                 val userPrompt = AgentPrompts.buildUserPrompt(
                     goal = goal,
                     stepHistory = stepHistory,
                     compactScreen = compactScreen,
                     extraHint = extraHint,
-                    userMemorySummary = memorySummary
+                    userMemorySummary = memorySummary,
+                    recentNotes = recentNotes
                 )
 
                 updateStatus("Step $step/$MAX_STEPS: Thinking...", "Thinking...")
@@ -844,7 +867,12 @@ class AgentController(
                     )
                 }
 
-                if (!isReplayingSkill && !isReadOnlyQuery && recordedSkillSteps.size >= 2) {
+                val realActionCount = recordedSkillSteps.count { it.action in REAL_UI_SKILL_ACTIONS }
+                if (!isReplayingSkill &&
+                    !isReadOnlyQuery &&
+                    failedStepsInTask <= 1 &&
+                    realActionCount >= 2
+                ) {
                     val learned = SkillCache.learnFromExecution(
                         context = service,
                         goal = goalForMemory,
@@ -896,6 +924,7 @@ class AgentController(
             }
             is AgentAction.OpenApp -> {
                 val success = service.executeAction { openApp(action.appName) }
+                if (!success) failedStepsInTask++
                 recordStep(step, modelUsed, "open_app(${action.appName}) — ${action.reason}", action.reason, success)
                 if (success) {
                     recordedSkillSteps.add(SkillStep(SkillCache.ACTION_OPEN_APP, action.appName, ""))
@@ -905,11 +934,19 @@ class AgentController(
             }
             is AgentAction.OpenPlayStore -> {
                 val success = service.executeAction { openPlayStore(action.appName) }
+                if (!success) failedStepsInTask++
                 recordStep(step, modelUsed, "open_play_store(${action.appName}) — ${action.reason}", action.reason, success)
                 ActionExecutionOutcome(StepOutcome.SETTLE_OPEN, succeeded = success)
             }
             is AgentAction.Click -> executeClickAction(step, modelUsed, action, service)
             is AgentAction.Type -> {
+                val actionKey = "type#${action.id}"
+                if (actionKey in failedActionsForScreen) {
+                    failedStepsInTask++
+                    val strictFail = "Action type(#${action.id}) FAILED. Do NOT repeat it; choose a different node, scroll, or use Search."
+                    recordStep(step, modelUsed, strictFail, action.reason, success = false)
+                    return ActionExecutionOutcome(StepOutcome.NO_DELAY, succeeded = false)
+                }
                 val inputLabel = try {
                     service.actionExecutor.getInputHintOrLabel(action.id)
                 } catch (e: Exception) {
@@ -917,14 +954,20 @@ class AgentController(
                     ""
                 }
                 val success = service.executeAction { typeText(action.id, action.text) }
-                recordStep(step, modelUsed, "type(#${action.id}, \"${action.text}\") — ${action.reason}", action.reason, success)
                 if (success) {
+                    recordStep(step, modelUsed, "type(#${action.id}, \"${action.text}\") — ${action.reason}", action.reason, true)
                     recordedSkillSteps.add(SkillStep(SkillCache.ACTION_TYPE_INPUT, inputLabel, action.text))
+                } else {
+                    failedStepsInTask++
+                    failedActionsForScreen.add(actionKey)
+                    val strictFail = "Action type(#${action.id}) FAILED. Do NOT repeat it; choose a different node, scroll, or use Search."
+                    recordStep(step, modelUsed, strictFail, action.reason, false)
                 }
                 ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
             }
             is AgentAction.Scroll -> {
                 val success = service.executeAction { scroll(action.direction) }
+                if (!success) failedStepsInTask++
                 val scrollHint = if (success) {
                     action.reason
                 } else {
@@ -938,11 +981,13 @@ class AgentController(
             }
             is AgentAction.GoBack -> {
                 val success = service.executeAction { pressBack() }
+                if (!success) failedStepsInTask++
                 recordStep(step, modelUsed, "go_back — ${action.reason}", action.reason, success)
                 ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
             }
             is AgentAction.GoHome -> {
                 val success = service.executeAction { pressHome() }
+                if (!success) failedStepsInTask++
                 recordStep(step, modelUsed, "go_home — ${action.reason}", action.reason, success)
                 ActionExecutionOutcome(StepOutcome.SETTLE_OPEN, succeeded = success)
             }
@@ -989,10 +1034,25 @@ class AgentController(
         val inPlayStore = service.executeAction { isForegroundPackage(PLAY_STORE_PACKAGE) }
         val isInstallClick = inPlayStore && clickedLabel.equals("install", ignoreCase = true)
 
+        val actionKey = "click#${action.id}"
+        if (actionKey in failedActionsForScreen) {
+            failedStepsInTask++
+            val strictFail = "Action click(#${action.id}) FAILED. Do NOT repeat it; choose a different node, scroll, or use Search."
+            recordStep(step, modelUsed, strictFail, action.reason, success = false)
+            return ActionExecutionOutcome(StepOutcome.NO_DELAY, succeeded = false)
+        }
+
         val success = service.executeAction { clickById(action.id) }
-        recordStep(step, modelUsed, "click(#${action.id}) — ${action.reason}", action.reason, success)
-        if (success && !isInstallClick && clickedLabel.isNotBlank()) {
-            recordedSkillSteps.add(SkillStep(SkillCache.ACTION_CLICK_LABEL, clickedLabel, ""))
+        if (success) {
+            recordStep(step, modelUsed, "click(#${action.id}) — ${action.reason}", action.reason, true)
+            if (!isInstallClick && clickedLabel.isNotBlank()) {
+                recordedSkillSteps.add(SkillStep(SkillCache.ACTION_CLICK_LABEL, clickedLabel, ""))
+            }
+        } else {
+            failedStepsInTask++
+            failedActionsForScreen.add(actionKey)
+            val strictFail = "Action click(#${action.id}) FAILED. Do NOT repeat it; choose a different node, scroll, or use Search."
+            recordStep(step, modelUsed, strictFail, action.reason, false)
         }
         return if (success && isInstallClick) {
             ActionExecutionOutcome(watchPlayStoreInstall(), succeeded = true)
@@ -1170,6 +1230,12 @@ class AgentController(
         private const val EMPTY_TREE_MESSAGE = "I can't read this screen."
 
         private val PLAY_STORE_OPEN_LABELS = setOf("open", "play")
+
+        private val REAL_UI_SKILL_ACTIONS = setOf(
+            SkillCache.ACTION_OPEN_APP,
+            SkillCache.ACTION_CLICK_LABEL,
+            SkillCache.ACTION_TYPE_INPUT
+        )
 
         private val META_RECALL_COMMANDS = setOf(
             "repeat that",

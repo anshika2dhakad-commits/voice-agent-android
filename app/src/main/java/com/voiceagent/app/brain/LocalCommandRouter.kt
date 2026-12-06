@@ -185,6 +185,7 @@ class LocalCommandRouter {
             val value = kvMatch.groupValues[2].trim().trimEnd('.', '!', '?')
             if (key.isNotEmpty() && value.isNotEmpty()) {
                 PersonalMemory.remember(context, key, value)
+                PersonalMemory.saveNote(context, "$key is $value")
                 return RouteResult.Handled("Got it, I'll remember that $key is $value.")
             }
         }
@@ -397,7 +398,7 @@ class LocalCommandRouter {
             }
         }
 
-        if (STORAGE_QUERY_REGEX.containsMatchIn(cleanLower) && !cleanLower.contains("settings")) {
+        if (isStorageQuery(cleanLower) && !cleanLower.contains("settings")) {
             return readDeviceStorage()
         }
 
@@ -417,7 +418,7 @@ class LocalCommandRouter {
             val usedGb = formatGb(usedBytes)
             val freeGb = formatGb(freeBytes)
             RouteResult.Handled(
-                "You have $usedGb GB used out of $totalGb GB total storage, leaving $freeGb GB remaining."
+                "You have $usedGb GB used out of $totalGb GB total, with $freeGb GB remaining."
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to read device storage", e)
@@ -716,6 +717,9 @@ class LocalCommandRouter {
     ): RouteResult? {
         val match = CALL_NAME_REGEX.matchEntire(original.trim()) ?: return null
         val nameQuery = match.groupValues[1].trim()
+            .trimEnd('.', '?', '!')
+            .replaceFirst(LEADING_TO_REGEX, "")
+            .trim()
         if (nameQuery.isEmpty()) {
             return null
         }
@@ -1039,11 +1043,21 @@ class LocalCommandRouter {
             "thank you very much"
         )
 
+        private fun isStorageQuery(lower: String): Boolean {
+            if (lower.contains("storage")) {
+                return true
+            }
+            if (!lower.contains("space")) {
+                return false
+            }
+            return STORAGE_SPACE_QUALIFIERS.any { qualifier -> lower.contains(qualifier) }
+        }
+
         fun isCacheableReadOnlyQuery(command: String): Boolean {
             val lower = command.trim().lowercase()
             if (lower.isEmpty()) return false
             if (lower.contains(" and ") || lower.contains(" then ")) return false
-            if (STORAGE_QUERY_REGEX.containsMatchIn(lower)) return false
+            if (isStorageQuery(lower)) return false
             return READ_ONLY_QUERY_REGEX.containsMatchIn(lower)
         }
 
@@ -1057,11 +1071,11 @@ class LocalCommandRouter {
             RegexOption.IGNORE_CASE
         )
         private val REMEMBER_NOTE_REGEX = Regex(
-            "^(?:remember\\s+(?:that|this)|note\\s+(?:that|this)|save\\s+(?:this\\s+)?note|don't\\s+forget(?:\\s+that)?|keep\\s+in\\s+mind(?:\\s+that)?)\\s+(.+)$",
+            "^(?:remember(?:\\s+(?:that|this))?|note(?:\\s+(?:that|this))?|save\\s+(?:this\\s+)?note|don't\\s+forget(?:\\s+that)?|keep\\s+in\\s+mind(?:\\s+that)?)\\s+(.+)$",
             RegexOption.IGNORE_CASE
         )
         private val SCHEDULE_STATEMENT_REGEX = Regex(
-            "^i\\s+(?:have|got)\\s+(?:a|an)\\s+(?:meeting|appointment|call|interview|exam|class|flight|train|doctor|dentist|session)\\b.+$",
+            "^(?:i\\s+(?:have|got)\\s+(?:a|an)\\s+(?:meeting|appointment|call|interview|exam|class|flight|train|doctor|dentist|session)\\b.+|i\\s+(?:parked|kept|put|left)\\b.+|my\\s+(?:meeting|appointment|flight|train|car|bike|exam|interview)\\s+is\\b.+)$",
             RegexOption.IGNORE_CASE
         )
         private val RECALL_QUERY_REGEX = Regex(
@@ -1079,10 +1093,10 @@ class LocalCommandRouter {
             "what did i say", "what did i just say", "what did i tell you", "repeat what i said"
         )
 
-        private val STORAGE_QUERY_REGEX = Regex(
-            "\\b(?:storage|space\\s+(?:left|remaining|free|filled|used)|free\\s+space|remaining\\s+space)\\b",
-            RegexOption.IGNORE_CASE
+        private val STORAGE_SPACE_QUALIFIERS = setOf(
+            "how much", "remaining", "free", "left", "filled", "used"
         )
+        private val LEADING_TO_REGEX = Regex("^to\\s+", RegexOption.IGNORE_CASE)
         private val READ_ONLY_QUERY_REGEX = Regex(
             "^(?:what|how\\s+much|how\\s+many|when|who|where|check|is\\s+there|do\\s+i)\\b",
             RegexOption.IGNORE_CASE

@@ -127,14 +127,20 @@ object SkillCache {
     }
 
     /**
-     * Compiles and persists a multi-variable [LearnedSkill] from [goal] and [steps] (requires >= 2 steps).
+     * Compiles and persists a multi-variable [LearnedSkill] from [goal] and [steps]
+     * (requires at least 2 real UI actions: click/type/open_app).
      */
     fun learnFromExecution(
         context: Context,
         goal: String,
         steps: List<SkillStep>
     ): LearnedSkill? {
-        if (steps.size < 2) {
+        val realUiActionCount = steps.count {
+            it.action == ACTION_OPEN_APP ||
+                it.action == ACTION_CLICK_LABEL ||
+                it.action == ACTION_TYPE_INPUT
+        }
+        if (steps.size < 2 || realUiActionCount < 2) {
             return null
         }
 

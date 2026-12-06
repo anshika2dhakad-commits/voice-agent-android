@@ -37,7 +37,8 @@ object PersonalMemory {
     private const val FILE_NAME = "personal_memory.json"
     private const val NOTES_FILE_NAME = "notes_memory.json"
     private const val QA_FILE_NAME = "recent_qa.json"
-    private const val MAX_NOTES = 40
+    private const val KEY_RECENT_NOTES = "recentNotes"
+    private const val MAX_RECENT_NOTES = 15
     private const val MAX_QA_ENTRIES = 25
     private const val DEFAULT_CACHE_TTL_MS = 5 * 60_000L
 
@@ -66,9 +67,13 @@ object PersonalMemory {
                     val keys = json.keys()
                     while (keys.hasNext()) {
                         val key = keys.next()
-                        val value = json.optString(key).trim()
-                        if (key.isNotBlank() && value.isNotEmpty()) {
-                            out[key] = value
+                        if (key == KEY_RECENT_NOTES) continue
+                        val rawValue = json.opt(key)
+                        if (rawValue is String) {
+                            val value = rawValue.trim()
+                            if (key.isNotBlank() && value.isNotEmpty()) {
+                                out[key] = value
+                            }
                         }
                     }
                     out
@@ -131,7 +136,7 @@ object PersonalMemory {
     }
 
     /**
-     * Saves a free-form note, schedule, or statement (e.g., "I have a meeting at 6:00 p.m. today").
+     * Saves a free-form note, schedule, or statement into `recentNotes` in `personal_memory.json` (max 15).
      */
     fun saveNote(context: Context, noteText: String) {
         val cleaned = noteText.trim().replace(Regex("\\s+"), " ")
@@ -142,7 +147,16 @@ object PersonalMemory {
                 .filterNot { it.text.equals(cleaned, ignoreCase = true) }
                 .toMutableList()
             notes.add(0, NoteEntry(text = cleaned, timestampMs = System.currentTimeMillis()))
-            writeNotesInternal(context, notes.take(MAX_NOTES))
+            writeNotesInternal(context, notes.take(MAX_RECENT_NOTES))
+        }
+    }
+
+    /**
+     * Returns up to [limit] most recent spoken notes/schedules (newest first).
+     */
+    fun getRecentNotes(context: Context, limit: Int = 5): List<NoteEntry> {
+        return synchronized(lock) {
+            loadNotesInternal(context).take(limit.coerceAtLeast(1))
         }
     }
 
@@ -269,7 +283,7 @@ object PersonalMemory {
      */
     fun buildPromptSummary(context: Context): String {
         val memories = loadAll(context)
-        val notes = loadNotes(context).take(8)
+        val notes = getRecentNotes(context, limit = 5)
         val recentQa = synchronized(lock) { loadQaInternal(context).take(3) }
 
         val sections = mutableListOf<String>()
@@ -277,7 +291,7 @@ object PersonalMemory {
             sections.add("Aliases: " + memories.entries.joinToString("; ") { (k, v) -> "$k=$v" })
         }
         if (notes.isNotEmpty()) {
-            sections.add("Saved Notes/Schedules: " + notes.joinToString(" | ") { it.text })
+            sections.add("Recent Spoken Notes/Schedules: " + notes.joinToString(" | ") { it.text })
         }
         if (recentQa.isNotEmpty()) {
             sections.add(
@@ -288,41 +302,72 @@ object PersonalMemory {
     }
 
     private fun loadNotesInternal(context: Context): List<NoteEntry> {
-        val file = File(context.applicationContext.filesDir, NOTES_FILE_NAME)
-        if (!file.exists()) return emptyList()
-        return try {
-            val raw = file.readText(Charsets.UTF_8)
-            if (raw.isBlank()) return emptyList()
-            val array = JSONArray(raw)
-            val out = mutableListOf<NoteEntry>()
-            for (i in 0 until array.length()) {
-                val obj = array.optJSONObject(i) ?: continue
-                val text = obj.optString("text").trim()
-                if (text.isNotEmpty()) {
-                    out.add(NoteEntry(text = text, timestampMs = obj.optLong("timestampMs", 0L)))
+        val combined = mutableListOf<NoteEntry>()
+        val mainFile = File(context.applicationContext.filesDir, FILE_NAME)
+        if (mainFile.exists()) {
+            try {
+                val raw = mainFile.readText(Charsets.UTF_8)
+                if (raw.isNotBlank()) {
+                    val notesArray = JSONObject(raw).optJSONArray(KEY_RECENT_NOTES)
+                    if (notesArray != null) {
+                        parseNotesArrayInto(notesArray, combined)
+                    }
                 }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to read $KEY_RECENT_NOTES from $FILE_NAME", e)
             }
-            out
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to read $NOTES_FILE_NAME", e)
-            emptyList()
+        }
+
+        // Preserve any legacy notes written to notes_memory.json before consolidation.
+        val legacyFile = File(context.applicationContext.filesDir, NOTES_FILE_NAME)
+        if (legacyFile.exists()) {
+            try {
+                val raw = legacyFile.readText(Charsets.UTF_8)
+                if (raw.isNotBlank()) {
+                    parseNotesArrayInto(JSONArray(raw), combined)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Skipped legacy $NOTES_FILE_NAME read: ${e.message}")
+            }
+        }
+
+        return combined
+            .sortedByDescending { it.timestampMs }
+            .distinctBy { it.text.lowercase() }
+            .take(MAX_RECENT_NOTES)
+    }
+
+    private fun parseNotesArrayInto(array: JSONArray, out: MutableList<NoteEntry>) {
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            val text = obj.optString("text").trim()
+            if (text.isNotEmpty()) {
+                out.add(NoteEntry(text = text, timestampMs = obj.optLong("timestampMs", 0L)))
+            }
         }
     }
 
     private fun writeNotesInternal(context: Context, notes: List<NoteEntry>) {
-        val file = File(context.applicationContext.filesDir, NOTES_FILE_NAME)
+        val mainFile = File(context.applicationContext.filesDir, FILE_NAME)
         try {
+            val root = if (mainFile.exists()) {
+                val raw = mainFile.readText(Charsets.UTF_8)
+                if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+            } else {
+                JSONObject()
+            }
             val array = JSONArray()
-            for (note in notes) {
+            for (note in notes.take(MAX_RECENT_NOTES)) {
                 array.put(
                     JSONObject()
                         .put("text", note.text)
                         .put("timestampMs", note.timestampMs)
                 )
             }
-            file.writeText(array.toString(2), Charsets.UTF_8)
+            root.put(KEY_RECENT_NOTES, array)
+            mainFile.writeText(root.toString(2), Charsets.UTF_8)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to write $NOTES_FILE_NAME", e)
+            Log.e(TAG, "Failed to write $KEY_RECENT_NOTES to $FILE_NAME", e)
         }
     }
 
@@ -403,9 +448,18 @@ object PersonalMemory {
     private fun writeAll(context: Context, memories: Map<String, String>) {
         val file = File(context.applicationContext.filesDir, FILE_NAME)
         try {
+            val existingRecentNotes = if (file.exists()) {
+                val raw = file.readText(Charsets.UTF_8)
+                if (raw.isNotBlank()) JSONObject(raw).optJSONArray(KEY_RECENT_NOTES) else null
+            } else {
+                null
+            }
             val json = JSONObject()
             for ((k, v) in memories) {
                 json.put(k, v)
+            }
+            if (existingRecentNotes != null) {
+                json.put(KEY_RECENT_NOTES, existingRecentNotes)
             }
             file.writeText(json.toString(2), Charsets.UTF_8)
             _memoryFlow.value = memories.toMap()

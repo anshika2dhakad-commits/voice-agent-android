@@ -64,17 +64,17 @@ class GroqClient {
                 continue
             }
 
-            val firstOutcome = executeGroqCall(
+            val outcome = executeGroqCall(
                 trimmedKey = trimmedKey,
                 model = model,
                 systemPrompt = systemPrompt,
                 userPrompt = userPrompt,
-                useJsonObjectFormat = true
+                useJsonObjectFormat = !model.contains("gpt-oss", ignoreCase = true)
             )
-            when (firstOutcome) {
-                is AttemptOutcome.Success -> return firstOutcome.result
+            when (outcome) {
+                is AttemptOutcome.Success -> return outcome.result
                 is AttemptOutcome.NetworkError -> {
-                    lastFailure = firstOutcome.message
+                    lastFailure = outcome.message
                     continue
                 }
                 is AttemptOutcome.RetryWithoutJsonFormat -> {
@@ -95,7 +95,7 @@ class GroqClient {
                     }
                 }
                 is AttemptOutcome.ModelError -> {
-                    lastFailure = firstOutcome.message
+                    lastFailure = outcome.message
                 }
             }
         }
@@ -239,11 +239,58 @@ class GroqClient {
             if (choices.length() == 0) return null
             val first = choices.optJSONObject(0) ?: return null
             val message = first.optJSONObject("message") ?: return null
-            message.optString("content").trim().ifEmpty { null }
+            val rawContent = message.optString("content").trim()
+            if (rawContent.isEmpty()) return null
+            extractFirstValidJsonObject(rawContent) ?: rawContent
         } catch (e: Exception) {
             Log.e(TAG, "Failed to parse Groq response envelope", e)
             null
         }
+    }
+
+    private fun extractFirstValidJsonObject(text: String): String? {
+        val cleaned = text.trim()
+            .removePrefix("```json")
+            .removePrefix("```JSON")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        var depth = 0
+        var startIdx = -1
+        var inString = false
+        var escaped = false
+        for (i in cleaned.indices) {
+            val ch = cleaned[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (ch == '\\' && inString) {
+                escaped = true
+                continue
+            }
+            if (ch == '"') {
+                inString = !inString
+                continue
+            }
+            if (inString) continue
+            if (ch == '{') {
+                if (depth == 0) startIdx = i
+                depth++
+            } else if (ch == '}' && depth > 0) {
+                depth--
+                if (depth == 0 && startIdx >= 0) {
+                    val candidate = cleaned.substring(startIdx, i + 1)
+                    try {
+                        JSONObject(candidate)
+                        return candidate
+                    } catch (_: Exception) {
+                        startIdx = -1
+                    }
+                }
+            }
+        }
+        return null
     }
 
     private fun extractErrorMessage(responseBody: String): String {
@@ -262,7 +309,7 @@ class GroqClient {
         private const val TAG = "VoiceAgent"
         private const val ENDPOINT_URL = "https://api.groq.com/openai/v1/chat/completions"
         private const val MAX_TOKENS = 512
-        private const val RATE_LIMIT_COOLDOWN_MS = 60_000L
+        private const val RATE_LIMIT_COOLDOWN_MS = 15_000L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val RETRYABLE_HTTP_CODES = setOf(400, 404, 429, 503)
 
@@ -278,7 +325,6 @@ class GroqClient {
             .build()
 
         val FALLBACK_MODELS: List<String> = listOf(
-            "llama-3.3-70b-versatile",
             "openai/gpt-oss-20b",
             "openai/gpt-oss-120b"
         )

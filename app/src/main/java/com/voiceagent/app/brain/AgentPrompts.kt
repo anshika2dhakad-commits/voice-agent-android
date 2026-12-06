@@ -62,25 +62,33 @@ object AgentPrompts {
         - If a login or account-picker appears, use `ask_user` to ask which email ID to select.
         - Do NOT ask unnecessary or repetitive questions. Only use `ask_user` when genuinely required (confirming Play Store install, choosing a login email, or confirming a sensitive action like Pay/Send/Delete/Save).
         - Never try `type` on a `btn` or `txt` node—only `type` on `in` nodes. If a Search bar is shown as `btn`, `click` it first so the editable `in` field opens.
-        - Never repeat a `scroll` direction that just FAILED in Step History—instead tap a Search icon, scroll the opposite direction, or use `go_back`.
-        - Use User Memory (aliases, saved notes, schedules, and recent Q&A) directly: if the user asks to recall something already in User Memory, answer immediately with `done`.
+        - Never repeat a `click(#id)`, `type(#id)`, or `scroll` that FAILED in Step History—choose a different node, scroll, or use Search instead.
+        - Check Recent Notes & User Memory FIRST before opening Clock, Calendar, or other apps—if the user asks about a saved schedule, reminder, or personal fact found there, answer immediately with `done`.
         - Always strictly obey the user's latest reply. Never assume a condition changed unless the screen or user explicitly confirms it.
     """.trimIndent()
 
     /**
-     * Formats the goal, prior step history, optional hint, and compact screen representation.
+     * Formats the goal, recent notes, prior step history, optional hint, and compact screen representation.
      */
     fun buildUserPrompt(
         goal: String,
         stepHistory: List<String>,
         compactScreen: String,
         extraHint: String? = null,
-        userMemorySummary: String = ""
+        userMemorySummary: String = "",
+        recentNotes: List<String> = emptyList()
     ): String {
         val historyBlock = if (stepHistory.isEmpty()) {
             "None yet"
         } else {
             stepHistory.mapIndexed { index, item -> "${index + 1}. $item" }.joinToString("\n")
+        }
+
+        val notesSection = if (recentNotes.isEmpty()) {
+            ""
+        } else {
+            "\nRecent Notes (last ${recentNotes.size}):\n" +
+                recentNotes.joinToString("\n") { "- $it" } + "\n"
         }
 
         val memorySection = if (userMemorySummary.isBlank()) {
@@ -97,7 +105,7 @@ object AgentPrompts {
 
         return """
             User Goal: $goal
-            $memorySection
+            $notesSection$memorySection
             Step History:
             $historyBlock
             $hintSection

@@ -1,8 +1,11 @@
 package com.voiceagent.app.accessibility
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Path
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -272,7 +275,8 @@ class ActionExecutor(
     }
 
     /**
-     * Clicks the node mapped to [id], walking up to the nearest clickable ancestor if needed.
+     * Clicks the node mapped to [id] via ACTION_CLICK, falling back to a physical coordinate tap
+     * if no clickable ancestor handles the action or ACTION_CLICK returns false.
      */
     fun clickById(id: Int): Boolean {
         val node = treeParser.getNode(id)
@@ -283,14 +287,37 @@ class ActionExecutor(
 
         return try {
             val target = findClickableTarget(node) ?: findClickableDescendant(node, depth = 0)
-            if (target == null) {
-                Log.w(TAG, "clickById: no clickable target for node $id")
-                false
+            if (target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                true
             } else {
-                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                Log.w(TAG, "clickById: ACTION_CLICK failed/unavailable for node $id; trying coordinate tap")
+                performCoordinateTapFallback(node, id)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to click node $id", e)
+            false
+        }
+    }
+
+    private fun performCoordinateTapFallback(node: AccessibilityNodeInfo, id: Int): Boolean {
+        return try {
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.isEmpty || rect.centerX() < 0 || rect.centerY() < 0) {
+                Log.w(TAG, "Coordinate tap fallback skipped for node $id: empty bounds $rect")
+                return false
+            }
+
+            val tapX = rect.centerX().toFloat()
+            val tapY = rect.centerY().toFloat()
+            val path = Path().apply { moveTo(tapX, tapY) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, TAP_GESTURE_DURATION_MS)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            val dispatched = service.dispatchGesture(gesture, null, null)
+            Log.i(TAG, "Coordinate tap fallback for node $id at (${tapX.toInt()},${tapY.toInt()}) -> dispatched=$dispatched")
+            dispatched
+        } catch (e: Exception) {
+            Log.e(TAG, "Coordinate tap fallback failed for node $id", e)
             false
         }
     }
@@ -589,6 +616,7 @@ class ActionExecutor(
         private const val TAG = "VoiceAgent"
         private const val MAX_PARENT_HOPS = 6
         private const val MAX_SCROLL_SEARCH_DEPTH = 30
+        private const val TAP_GESTURE_DURATION_MS = 15L
         private val LEADING_CONNECTOR_REGEX = Regex("^(?:and|then)\\b\\s*|^,\\s*", RegexOption.IGNORE_CASE)
     }
 }
