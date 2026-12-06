@@ -74,6 +74,7 @@ class AgentController(
     private val recordedSkillSteps = mutableListOf<SkillStep>()
     private val visitedPackages = linkedSetOf<String>()
     private val failedActionsForScreen = mutableSetOf<String>()
+    private val taskDecomposer = TaskDecomposer()
 
     private var currentApiKey: String = ""
     private var currentGroqApiKey: String = ""
@@ -518,6 +519,10 @@ class AgentController(
                 runLoop(apiKey = apiKey, goal = preExecResult.remainingGoal)
             }
             RouteResult.NotHandled -> {
+                val handledOffline = tryHandlePureOfflineSubTasks(resolvedGoal, service)
+                if (handledOffline) {
+                    return
+                }
                 if (!hasAnyApiKey()) {
                     finishWithError("Enter a Groq or Gemini API key first.")
                     return
@@ -525,6 +530,71 @@ class AgentController(
                 runLoop(apiKey = apiKey, goal = resolvedGoal)
             }
         }
+    }
+
+    private suspend fun CoroutineScope.tryHandlePureOfflineSubTasks(
+        resolvedGoal: String,
+        service: AgentAccessibilityService
+    ): Boolean {
+        val decomposition = try {
+            taskDecomposer.decompose(service, resolvedGoal)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FileLogger.w(TAG, "TaskDecomposer error: ${e.message}")
+            DecompositionOutcome.FallbackToCloud
+        }
+
+        val subTasks = when (decomposition) {
+            is DecompositionOutcome.RegexSplit -> decomposition.subTasks
+            is DecompositionOutcome.OfflineLlm -> decomposition.subTasks
+            DecompositionOutcome.FallbackToCloud -> return false
+        }
+
+        if (subTasks.isEmpty()) return false
+        val planSummary = subTasks.joinToString(" -> ") { task ->
+            val arg = task.target.ifEmpty { task.query.ifEmpty { task.text } }
+            if (arg.isNotEmpty()) "${task.type.wireName}($arg)" else task.type.wireName
+        }
+        val sourceTag = if (decomposition is DecompositionOutcome.OfflineLlm) {
+            decomposition.choice.displayName
+        } else {
+            "regex"
+        }
+        appendLog("Step 0 [decompose:$sourceTag]: $planSummary")
+
+        val allPureLocal = subTasks.all {
+            it.type == SubTaskType.OPEN_APP ||
+                it.type == SubTaskType.CALL ||
+                it.type == SubTaskType.SCROLL
+        }
+        if (!allPureLocal) {
+            stepHistory.add("Planned steps ($sourceTag): $planSummary")
+            return false
+        }
+
+        var executedAny = false
+        for (sub in subTasks) {
+            if (!isActive) return true
+            val cmd = when (sub.type) {
+                SubTaskType.OPEN_APP -> "open ${sub.target}"
+                SubTaskType.CALL -> "call ${sub.target}"
+                SubTaskType.SCROLL -> "scroll ${sub.target.ifBlank { "down" }}"
+                else -> return false
+            }
+            val res = localRouter.routeLocalOnly(cmd, service)
+            if (res !is RouteResult.Handled) {
+                return false
+            }
+            executedAny = true
+            stepHistory.add("$cmd -> OK")
+            delay(500L)
+        }
+        if (executedAny) {
+            finishHandledGoal(resolvedGoal, "Done.", service, stepLabel = "Step 0 [$sourceTag]")
+            return true
+        }
+        return false
     }
 
     private suspend fun CoroutineScope.replaySkill(
