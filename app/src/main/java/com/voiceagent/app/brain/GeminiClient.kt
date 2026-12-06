@@ -107,8 +107,9 @@ class GeminiClient {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IOException) {
+                rateLimitedUntilMs[model] = SystemClock.elapsedRealtime() + QUOTA_COOLDOWN_MS
                 lastFailure = "Network error ($model): ${e.message ?: "timeout"}"
-                Log.w(TAG, "Network error calling $model (${e.message}); trying next fallback model.")
+                Log.w(TAG, "Network error calling $model (${e.message}); cooling down and trying next fallback model.")
             } catch (e: Exception) {
                 lastFailure = "Request error ($model): ${e.message ?: "Unknown error"}"
                 Log.e(TAG, "Unexpected error calling $model", e)
@@ -205,6 +206,15 @@ class GeminiClient {
 
         private val unavailableModels: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
         private val rateLimitedUntilMs = ConcurrentHashMap<String, Long>()
+
+        /**
+         * Returns true when [model] is currently marked unavailable or within its cooldown window.
+         */
+        fun isModelCoolingDown(model: String): Boolean {
+            if (model in unavailableModels) return true
+            val blockedUntil = rateLimitedUntilMs[model] ?: return false
+            return SystemClock.elapsedRealtime() < blockedUntil
+        }
 
         private val sharedHttpClient: OkHttpClient = OkHttpClient.Builder()
             .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))

@@ -13,12 +13,14 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.StatFs
 import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
+import android.telecom.TelecomManager
 import android.util.Log
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
@@ -970,29 +972,94 @@ class LocalCommandRouter {
         displayName: String,
         enableSpeaker: Boolean
     ): RouteResult {
+        val cleanedNumber = rawNumber.filterIndexed { index, ch ->
+            ch.isDigit() || (index == 0 && ch == '+')
+        }.ifEmpty { rawNumber.trim() }
+
+        val telecomManager = try {
+            context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+        } catch (e: Exception) {
+            FileLogger.w(TAG, "TelecomManager unavailable: ${e.message}")
+            null
+        }
+        val defaultDialer = try {
+            telecomManager?.defaultDialerPackage
+        } catch (e: Exception) {
+            FileLogger.w(TAG, "Unable to read defaultDialerPackage: ${e.message}")
+            null
+        }
+
         val hasCallPermission = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.CALL_PHONE
         ) == PackageManager.PERMISSION_GRANTED
-        val telUri = Uri.parse("tel:${Uri.encode(rawNumber)}")
-        val action = if (hasCallPermission) Intent.ACTION_CALL else Intent.ACTION_DIAL
-        val intent = Intent(action, telUri)
+
         val spokenMessage = when {
             hasCallPermission && enableSpeaker -> "Calling $displayName on speaker."
             hasCallPermission -> "Calling $displayName."
             enableSpeaker -> "Opened dialer for $displayName (enable Speaker after tapping Call)."
             else -> "Dialing $displayName."
         }
-        val launched = launchIntent(
+
+        if (hasCallPermission) {
+            val placedDirect = if (telecomManager != null) {
+                try {
+                    telecomManager.placeCall(Uri.fromParts("tel", cleanedNumber, null), Bundle())
+                    FileLogger.i(TAG, "Placed direct call via TelecomManager.placeCall for $displayName")
+                    true
+                } catch (e: Exception) {
+                    FileLogger.w(TAG, "TelecomManager.placeCall failed; falling back to Intent: ${e.message}")
+                    false
+                }
+            } else {
+                false
+            }
+
+            if (placedDirect) {
+                if (enableSpeaker) {
+                    enableSpeakerphoneAfterCallStart(context)
+                }
+                return RouteResult.Handled(spokenMessage)
+            }
+
+            val fallbackIntent = Intent(
+                Intent.ACTION_CALL,
+                Uri.parse("tel:${Uri.encode(cleanedNumber)}")
+            ).apply {
+                if (!defaultDialer.isNullOrBlank()) {
+                    setPackage(defaultDialer)
+                }
+            }
+            val launchedFallback = launchIntent(
+                context = context,
+                intent = fallbackIntent,
+                successMessage = spokenMessage,
+                actionLabel = "place call"
+            )
+            if (launchedFallback is RouteResult.Handled && enableSpeaker) {
+                enableSpeakerphoneAfterCallStart(context)
+            }
+            return launchedFallback
+        }
+
+        val dialIntent = Intent(
+            Intent.ACTION_DIAL,
+            Uri.parse("tel:${Uri.encode(cleanedNumber)}")
+        ).apply {
+            if (!defaultDialer.isNullOrBlank()) {
+                setPackage(defaultDialer)
+            }
+        }
+        val launchedDial = launchIntent(
             context = context,
-            intent = intent,
+            intent = dialIntent,
             successMessage = spokenMessage,
-            actionLabel = if (hasCallPermission) "place call" else "dial contact"
+            actionLabel = "dial contact"
         )
-        if (launched is RouteResult.Handled && enableSpeaker) {
+        if (launchedDial is RouteResult.Handled && enableSpeaker) {
             enableSpeakerphoneAfterCallStart(context)
         }
-        return launched
+        return launchedDial
     }
 
     private suspend fun enableSpeakerphoneAfterCallStart(context: Context) {
@@ -1569,9 +1636,17 @@ class LocalCommandRouter {
                 .trim()
                 .trimEnd('.', '?', '!', ',')
                 .trim()
-            val hasSpeaker = SPEAKER_SUFFIX_REGEX.containsMatchIn(target)
-            if (hasSpeaker) {
-                target = SPEAKER_SUFFIX_REGEX.replace(target, "").trim()
+            var hasSpeaker = false
+            while (true) {
+                val before = target
+                if (SPEAKER_SUFFIX_REGEX.containsMatchIn(target)) {
+                    hasSpeaker = true
+                    target = SPEAKER_SUFFIX_REGEX.replace(target, "").trim()
+                }
+                if (PHONE_APP_SUFFIX_REGEX.containsMatchIn(target)) {
+                    target = PHONE_APP_SUFFIX_REGEX.replace(target, "").trim()
+                }
+                if (target == before) break
             }
             target = target.replaceFirst(LEADING_TO_REGEX, "").trim()
             if (target.isEmpty()) return null
@@ -1810,6 +1885,10 @@ class LocalCommandRouter {
         )
         private val SPEAKER_SUFFIX_REGEX = Regex(
             "\\s+(?:on|with)\\s+speaker$",
+            RegexOption.IGNORE_CASE
+        )
+        private val PHONE_APP_SUFFIX_REGEX = Regex(
+            "\\s+(?:using|on|via|by)\\s+(?:the\\s+)?phone$",
             RegexOption.IGNORE_CASE
         )
         private val NON_ALPHANUMERIC_CONTACT_REGEX = Regex("[^\\p{L}\\p{Nd}\\s]")

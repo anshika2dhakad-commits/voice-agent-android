@@ -261,7 +261,6 @@ class AgentController(
                 if (outcome.succeeded) {
                     val actionDesc = "${confirmedPending.action::class.simpleName}(${confirmedPending.label})"
                     val confirmLog = "Step [safety-confirmed] [OK]: $actionDesc"
-                    Log.i(TAG, confirmLog)
                     appendLog(confirmLog)
                     if (isFinalConfirmedActionLabel(confirmedPending.label)) {
                         maybeLearnSkillFromExecution(service)
@@ -304,7 +303,6 @@ class AgentController(
                 val clicked = service.executeAction { clickById(skillPending.nodeId) }
                 if (clicked) {
                     val line = "Step [skill] [OK]: click(${skillPending.label})"
-                    Log.i(TAG, line)
                     stepHistory.add("click(${skillPending.label}) -> OK")
                     recordedSkillSteps.add(SkillStep(SkillCache.ACTION_CLICK_LABEL, skillPending.label, ""))
                     appendLog(line)
@@ -487,7 +485,6 @@ class AgentController(
         when (preExecResult) {
             is RouteResult.Handled -> {
                 val line = "Step 0 [local] [OK]: ${preExecResult.message}"
-                Log.i(TAG, line)
                 appendLog(line)
                 _uiState.update {
                     it.copy(
@@ -500,7 +497,6 @@ class AgentController(
             }
             is RouteResult.PreExecutedAndContinue -> {
                 val line = "Step 0 [local] [OK]: ${preExecResult.completedAction}"
-                Log.i(TAG, line)
                 stepHistory.add("${preExecResult.completedAction} -> OK")
                 val openedName = preExecResult.completedAction
                     .removePrefix("Opened ")
@@ -608,7 +604,6 @@ class AgentController(
         val skill = skillMatch.skill
         if (startIndex == 0) {
             val startMsg = "Step [skill]: Replaying learned workflow (${skill.steps.size} steps, 0 API calls)..."
-            Log.i(TAG, startMsg)
             appendLog(startMsg)
         }
 
@@ -660,7 +655,6 @@ class AgentController(
                             )
                             lastAskedQuestion = question
                             val logLine = "Step [skill] [safety]: Sensitive action '$targetLabel' — asking confirmation."
-                            Log.i(TAG, logLine)
                             appendLog(logLine)
                             _uiState.update {
                                 it.copy(
@@ -724,7 +718,6 @@ class AgentController(
             SkillCache.incrementUseCount(service, skill.id)
             val doneMsg = "Done (0-API skill replay)."
             val doneLog = "Step [skill] [OK]: Replayed '${skill.pattern}' in 0 API calls."
-            Log.i(TAG, doneLog)
             appendLog(doneLog)
             _uiState.update {
                 it.copy(
@@ -836,8 +829,12 @@ class AgentController(
                 }
 
                 val isStuck = sameScreenCount >= 2
-                val modelsToUse = if (isStuck) {
-                    appendLog("Step $step/$MAX_STEPS: Screen unchanged for 2 steps -> escalating to gemini-3.8-flash")
+                val escalatedModel = GeminiClient.ESCALATED_FALLBACK_MODELS.firstOrNull().orEmpty()
+                val canEscalate = isStuck &&
+                    escalatedModel.isNotEmpty() &&
+                    !GeminiClient.isModelCoolingDown(escalatedModel)
+                val modelsToUse = if (canEscalate) {
+                    appendLog("Step $step/$MAX_STEPS: Screen unchanged for 2 steps -> escalating to $escalatedModel")
                     GeminiClient.ESCALATED_FALLBACK_MODELS
                 } else {
                     GeminiClient.DEFAULT_FALLBACK_MODELS
@@ -963,7 +960,6 @@ class AgentController(
         stepLabel: String
     ) {
         val line = "$stepLabel [OK]: $message"
-        Log.i(TAG, line)
         appendLog(line)
         if (!isMetaRecallCommand(rawGoal)) {
             PersonalMemory.recordInteraction(
@@ -1238,7 +1234,6 @@ class AgentController(
         return when (action) {
             is AgentAction.Done -> {
                 val msg = "Step $step/$MAX_STEPS [$modelUsed] Done: ${action.message}"
-                Log.i(TAG, msg)
                 appendLog(msg)
 
                 val goalForMemory = originalGoalForLearning.ifEmpty { currentGoal }
@@ -1268,7 +1263,6 @@ class AgentController(
             }
             is AgentAction.AskUser -> {
                 val msg = "Step $step/$MAX_STEPS [$modelUsed] Ask user: ${action.message}"
-                Log.i(TAG, msg)
                 lastAskedQuestion = action.message
                 appendLog(msg)
                 _uiState.update {
@@ -1473,7 +1467,6 @@ class AgentController(
         message: String
     ): ActionExecutionOutcome {
         val logLine = "Step $step/$MAX_STEPS [$modelUsed] $actionLabel -> Done: $message"
-        Log.i(TAG, logLine)
         appendLog(logLine)
         _uiState.update {
             it.copy(
@@ -1531,7 +1524,6 @@ class AgentController(
             )
             lastAskedQuestion = question
             val logLine = "Step $step/$MAX_STEPS [safety]: Sensitive action '$effectiveLabel' — asking confirmation."
-            Log.i(TAG, logLine)
             appendLog(logLine)
             _uiState.update {
                 it.copy(
@@ -1641,7 +1633,6 @@ class AgentController(
             if (opened) {
                 delay(PLAY_STORE_LAUNCH_SETTLE_MS)
                 val line = "Step [local] [OK]: App installed and opened."
-                Log.i(TAG, line)
                 stepHistory.add("App installed and opened.")
                 appendLog(line)
                 updateStatus("App installed and opened.", "Opened app")
@@ -1677,7 +1668,6 @@ class AgentController(
     ) {
         val outcome = if (success) "OK" else "FAILED"
         val line = "Step $step/$MAX_STEPS [$modelUsed] [$outcome]: $summary"
-        Log.d(TAG, line)
         stepHistory.add("$summary -> $outcome")
         appendLog(line)
         updateStatus(
@@ -1768,7 +1758,6 @@ class AgentController(
             )
             if (learned != null) {
                 val learnLine = "Learned skill saved: \"${learned.pattern}\" (${learned.steps.size} steps)"
-                Log.i(TAG, learnLine)
                 appendLog(learnLine)
             }
         }

@@ -284,4 +284,30 @@ class LocalCommandRouterTest {
             assertTrue("Expected affirmative reply for '$reply'", AgentController.isAffirmativeReplyNormalized(reply))
         }
     }
+
+    @Test
+    fun directPhoneSuffixes_stripPhoneChooserPhrasesCorrectly() {
+        val usingPhone = LocalCommandRouter.parseCallCommand("call Anshu using phone")
+        assertNotNull(usingPhone)
+        assertEquals("Anshu", usingPhone?.target)
+        assertFalse(usingPhone?.enableSpeaker == true)
+
+        val onPhone = LocalCommandRouter.parseCallCommand("call Anshu on phone")
+        assertNotNull(onPhone)
+        assertEquals("Anshu", onPhone?.target)
+        assertFalse(onPhone?.enableSpeaker == true)
+
+        val viaPhone = LocalCommandRouter.parseCallCommand("dial Anshu via phone")
+        assertNotNull(viaPhone)
+        assertEquals("Anshu", viaPhone?.target)
+
+        val byPhone = LocalCommandRouter.parseCallCommand("make a call to Anshu by phone")
+        assertNotNull(byPhone)
+        assertEquals("Anshu", byPhone?.target)
+
+        val onSpeaker = LocalCommandRouter.parseCallCommand("call Anshu on speaker")
+        assertNotNull(onSpeaker)
+        assertEquals("Anshu", onSpeaker?.target)
+        assertTrue(onSpeaker?.enableSpeaker == true)
+    }
 }
