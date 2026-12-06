@@ -4,6 +4,14 @@ import android.content.Context
 import android.util.Log
 
 /**
+ * Guardrail confirmation strictness levels.
+ */
+enum class GuardrailMode {
+    BALANCED,
+    STRICT
+}
+
+/**
  * Privacy and high-stakes action guardrails for Phase 4 and Phase 10.
  */
 object SafetyGuard {
@@ -57,8 +65,13 @@ object SafetyGuard {
         "remove",
         "confirm",
         "save",
+        "post",
+        "submit",
         "transfer",
+        "upi",
         "uninstall",
+        "reset",
+        "format",
         "checkout"
     )
 
@@ -68,12 +81,12 @@ object SafetyGuard {
     )
 
     private val ALWAYS_CONFIRM_REGEX: Regex = Regex(
-        "\\b(?:pay|uninstall|transfer|place\\s+order|checkout)\\b",
+        "\\b(?:pay|transfer|upi|uninstall|reset|format|place\\s+order|checkout)\\b",
         RegexOption.IGNORE_CASE
     )
 
     private val SOFT_SENSITIVE_VERB_REGEX: Regex = Regex(
-        "\\b(send|delete|save|remove|confirm)\\b",
+        "\\b(send|delete|save|post|submit|remove|confirm)\\b",
         RegexOption.IGNORE_CASE
     )
 
@@ -183,9 +196,39 @@ object SafetyGuard {
     }
 
     /**
-     * Returns true when confirmation should pause execution for [buttonLabel] under [mode].
-     * In [GUARDRAIL_BALANCED] mode, `Pay`/`Uninstall` still confirm always, while `Send`/`Delete`/`Save`
-     * skip redundant confirmation if [userCommand] immediately named that direct action.
+     * Returns configured guardrail mode enum ([GuardrailMode.BALANCED] by default).
+     */
+    fun getGuardrailModeEnum(context: Context?): GuardrailMode {
+        return if (getGuardrailMode(context) == GUARDRAIL_STRICT) {
+            GuardrailMode.STRICT
+        } else {
+            GuardrailMode.BALANCED
+        }
+    }
+
+    /**
+     * Returns true when confirmation should pause execution for [actionLabel] under [mode].
+     */
+    fun shouldConfirmAction(
+        actionLabel: String,
+        userCommand: String,
+        mode: GuardrailMode
+    ): Boolean {
+        val cleanLabel = actionLabel.trim()
+        if (cleanLabel.isEmpty() || !isSensitiveAction(cleanLabel)) {
+            return false
+        }
+        if (ALWAYS_CONFIRM_REGEX.containsMatchIn(cleanLabel)) {
+            return true
+        }
+        if (mode == GuardrailMode.STRICT) {
+            return true
+        }
+        return !isBalancedExplicitAuthorization(cleanLabel, userCommand)
+    }
+
+    /**
+     * Returns true when confirmation should pause execution for [buttonLabel] under configured [mode].
      */
     fun shouldConfirmSensitiveAction(
         buttonLabel: String?,
@@ -193,37 +236,61 @@ object SafetyGuard {
         context: Context? = null,
         mode: String = getGuardrailMode(context)
     ): Boolean {
-        if (!isSensitiveAction(buttonLabel)) {
-            return false
+        val enumMode = if (mode.trim().lowercase() == GUARDRAIL_STRICT) {
+            GuardrailMode.STRICT
+        } else {
+            GuardrailMode.BALANCED
         }
-        val cleanLabel = buttonLabel.orEmpty().trim()
-        if (mode.trim().lowercase() == GUARDRAIL_STRICT) {
-            return true
-        }
-        if (ALWAYS_CONFIRM_REGEX.containsMatchIn(cleanLabel)) {
-            return true
-        }
-        return !matchesImmediateExplicitAction(cleanLabel, userCommand)
+        return shouldConfirmAction(
+            actionLabel = buttonLabel.orEmpty(),
+            userCommand = userCommand.orEmpty(),
+            mode = enumMode
+        )
     }
 
-    private fun matchesImmediateExplicitAction(buttonLabel: String, userCommand: String?): Boolean {
-        if (userCommand.isNullOrBlank()) return false
-        val labelVerbs = SOFT_SENSITIVE_VERB_REGEX.findAll(buttonLabel)
-            .map { it.groupValues[1].lowercase() }
-            .toSet()
-        if (labelVerbs.isEmpty()) return false
-
-        var cmd = userCommand.trim().lowercase().replace(Regex("\\s+"), " ")
-        repeat(2) {
-            cmd = POLITE_CMD_PREFIX_REGEX.replaceFirst(cmd, "").trim()
-        }
-        cmd = cmd.trimEnd('.', '?', '!', ',').trim()
-        if (cmd.isEmpty()) return false
-        if (cmd.contains(" and ") || cmd.contains(" then ") || cmd.startsWith("open ")) {
+    private fun isBalancedExplicitAuthorization(actionLabel: String, userCommand: String): Boolean {
+        val normalizedCmd = userCommand.trim()
+            .lowercase()
+            .replace(Regex("[.,?!'\":;]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (normalizedCmd.isEmpty()) {
             return false
         }
 
-        val tapMatch = IMMEDIATE_TAP_ACTION_REGEX.matchEntire(cmd)
+        val labelVerbs = SOFT_SENSITIVE_VERB_REGEX.findAll(actionLabel)
+            .map { it.groupValues[1].lowercase() }
+            .toSet()
+        if (labelVerbs.isEmpty()) {
+            return false
+        }
+
+        if ("send" in labelVerbs) {
+            val authorizedSend = SEND_AUTH_TOKENS.any { token ->
+                normalizedCmd.contains(token) || Regex("\\bsend\\b").containsMatchIn(normalizedCmd)
+            }
+            if (authorizedSend) return true
+        }
+
+        if ("delete" in labelVerbs) {
+            val authorizedDelete = DELETE_AUTH_PHRASES.any { phrase ->
+                normalizedCmd.contains(phrase)
+            }
+            if (authorizedDelete) return true
+        }
+
+        if ("save" in labelVerbs) {
+            val authorizedSave = SAVE_AUTH_PHRASES.any { phrase ->
+                normalizedCmd.contains(phrase)
+            }
+            if (authorizedSave) return true
+        }
+
+        var cleanCmd = normalizedCmd
+        repeat(2) {
+            cleanCmd = POLITE_CMD_PREFIX_REGEX.replaceFirst(cleanCmd, "").trim()
+        }
+        val tapMatch = IMMEDIATE_TAP_ACTION_REGEX.matchEntire(cleanCmd)
         if (tapMatch != null) {
             val targetPhrase = tapMatch.groupValues[1]
             val cmdVerbs = SOFT_SENSITIVE_VERB_REGEX.findAll(targetPhrase)
@@ -231,13 +298,36 @@ object SafetyGuard {
                 .toSet()
             return cmdVerbs.any { it in labelVerbs }
         }
-
-        val directMatch = IMMEDIATE_DIRECT_ACTION_REGEX.matchEntire(cmd)
-        if (directMatch != null) {
-            return directMatch.groupValues[1].lowercase() in labelVerbs
-        }
-        return false
+        val directMatch = IMMEDIATE_DIRECT_ACTION_REGEX.matchEntire(cleanCmd)
+        return directMatch != null && directMatch.groupValues[1].lowercase() in labelVerbs
     }
+
+    private val SEND_AUTH_TOKENS = listOf(
+        "send it",
+        "yes send",
+        "click send",
+        "tap send",
+        "click on send",
+        "tap on send",
+        "message "
+    )
+
+    private val DELETE_AUTH_PHRASES = listOf(
+        "delete it",
+        "delete for everyone",
+        "click delete",
+        "tap delete",
+        "click on delete",
+        "tap on delete"
+    )
+
+    private val SAVE_AUTH_PHRASES = listOf(
+        "save it",
+        "click save",
+        "tap save",
+        "click on save",
+        "tap on save"
+    )
 
     /**
      * Returns true when [packageName] belongs to a sensitive banking, UPI, or password app.

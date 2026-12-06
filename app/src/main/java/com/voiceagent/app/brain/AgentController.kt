@@ -10,6 +10,7 @@ import com.voiceagent.app.memory.PersonalMemory
 import com.voiceagent.app.memory.SkillCache
 import com.voiceagent.app.memory.SkillMatch
 import com.voiceagent.app.memory.SkillStep
+import com.voiceagent.app.safety.GuardrailMode
 import com.voiceagent.app.safety.SafetyGuard
 import com.voiceagent.app.utils.FileLogger
 import com.voiceagent.app.voice.NumberOverlayManager
@@ -74,7 +75,14 @@ class AgentController(
     private val recordedSkillSteps = mutableListOf<SkillStep>()
     private val visitedPackages = linkedSetOf<String>()
     private val failedActionsForScreen = mutableSetOf<String>()
+    private val recentUiSteps = mutableListOf<RecentUiStep>()
     private val taskDecomposer = TaskDecomposer()
+
+    private data class RecentUiStep(
+        val action: String,
+        val nodeId: Int,
+        val label: String
+    )
 
     private var currentApiKey: String = ""
     private var currentGroqApiKey: String = ""
@@ -403,6 +411,7 @@ class AgentController(
         recordedSkillSteps.clear()
         visitedPackages.clear()
         failedActionsForScreen.clear()
+        recentUiSteps.clear()
         stepsExecutedInTask = 0
         failedStepsInTask = 0
         currentScreenHash = 0
@@ -1426,7 +1435,12 @@ class AgentController(
             }
             is AgentAction.GoBack -> {
                 val success = service.executeAction { pressBack() }
-                if (success) service.invalidateUiCache() else failedStepsInTask++
+                if (success) {
+                    service.invalidateUiCache()
+                    recordRecentUiStep("go_back", -1, "")
+                } else {
+                    failedStepsInTask++
+                }
                 recordStep(step, modelUsed, "go_back — ${action.reason}", action.reason, success)
                 ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
             }
@@ -1509,8 +1523,9 @@ class AgentController(
             lastConfirmedSensitiveScreenHash == currentScreenHash
         val isSafetyBypassed = bypassSafetyGuard || confirmedNodeId == id || sameScreenConfirmed
 
-        if ((SafetyGuard.shouldConfirmSensitiveAction(nodeLabel, currentGoal, service) ||
-                SafetyGuard.shouldConfirmSensitiveAction(label, currentGoal, service)) &&
+        val guardrailMode = SafetyGuard.getGuardrailModeEnum(service)
+        if ((SafetyGuard.shouldConfirmAction(nodeLabel, currentGoal, guardrailMode) ||
+                SafetyGuard.shouldConfirmAction(label, currentGoal, guardrailMode)) &&
             !isSafetyBypassed
         ) {
             val question = "Should I $displayVerb $effectiveLabel?"
@@ -1551,6 +1566,20 @@ class AgentController(
             effectiveLabel.equals("install", ignoreCase = true)
 
         val actionKey = "$actionName#$id"
+        if (actionName == "click" && isClickGoBackPingPong(id)) {
+            failedStepsInTask++
+            failedActionsForScreen.add(actionKey)
+            val loopWarning =
+                "LOOP DETECTED: click(#$id) opened the wrong screen/popup earlier. Do NOT click #$id again — if a profile popup has a 'Message' button, tap that, or tap a different node/Search."
+            stepHistory.add(loopWarning)
+            appendLog("Step $step/$MAX_STEPS [loop]: $loopWarning")
+            updateStatus(
+                status = "Step $step/$MAX_STEPS: Loop detected on #$id",
+                short = "Avoiding loop..."
+            )
+            return ActionExecutionOutcome(StepOutcome.NO_DELAY, succeeded = false)
+        }
+
         if (actionKey in failedActionsForScreen) {
             failedStepsInTask++
             val strictFail = "Action $actionName(#$id) FAILED. Do NOT repeat it; choose a different node, scroll, or use Search."
@@ -1561,6 +1590,7 @@ class AgentController(
         val success = service.executeAction { executorBlock(id, label) }
         if (success) {
             service.invalidateUiCache()
+            recordRecentUiStep(actionName, id, effectiveLabel)
             recordStep(
                 step,
                 modelUsed,
@@ -1727,6 +1757,20 @@ class AgentController(
     private fun isMetaRecallCommand(raw: String): Boolean {
         val lower = raw.trim().lowercase().trimEnd('.', '?', '!')
         return lower in META_RECALL_COMMANDS
+    }
+
+    private fun isClickGoBackPingPong(nodeId: Int): Boolean {
+        if (recentUiSteps.size < 2) return false
+        val last = recentUiSteps[recentUiSteps.lastIndex]
+        val prev = recentUiSteps[recentUiSteps.lastIndex - 1]
+        return last.action == "go_back" && prev.action == "click" && prev.nodeId == nodeId
+    }
+
+    private fun recordRecentUiStep(action: String, nodeId: Int, label: String) {
+        recentUiSteps.add(RecentUiStep(action = action, nodeId = nodeId, label = label))
+        while (recentUiSteps.size > 6) {
+            recentUiSteps.removeAt(0)
+        }
     }
 
     private fun recordForegroundPackage(service: AgentAccessibilityService) {

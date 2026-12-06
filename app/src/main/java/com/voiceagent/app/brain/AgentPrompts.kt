@@ -77,6 +77,7 @@ object AgentPrompts {
         - Use `show_numbers` / `hide_numbers` immediately whenever the user asks to show/put/label numbers on the screen or hide/remove numbers—never ask for confirmation.
         - When the user asks to open an app (e.g., Contacts), return "done" immediately once that app is open—NEVER ask "Which app would you like me to open next?".
         - In WhatsApp or Share flows, selecting a contact only opens the preview/caption screen. NEVER return "done" until you have actually tapped the Send button.
+        - In WhatsApp, if tapping a contact opens a profile popup showing "Message" / "Message contact", tap "Message" instead of pressing go_back.
         - Use `go_home` whenever the user wants to close/exit an app or return to the phone's home screen—do NOT click an in-app back button or return `done` while still inside an app.
         - Use `go_back` to press the Android system Back button.
         - Use `open_app` if the target app is not on screen. If `open_app` fails because it is not installed, do NOT guess alternate names more than once—immediately use `ask_user` to ask whether to install from Play Store.

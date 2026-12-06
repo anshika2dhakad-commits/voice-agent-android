@@ -185,7 +185,10 @@ class ActionExecutor(
 
         return try {
             val array = JSONArray(service.captureScreenJson())
-            var containsMatchId: Int? = null
+            var exactAvatarId: Int? = null
+            var containsNonAvatarId: Int? = null
+            var containsAvatarId: Int? = null
+
             for (i in 0 until array.length()) {
                 val obj = array.optJSONObject(i) ?: continue
                 val id = obj.optInt("id", -1)
@@ -193,16 +196,28 @@ class ActionExecutor(
 
                 val text = obj.optString("text").trim()
                 val desc = obj.optString("desc").trim()
+                val liveNode = treeParser.getNode(id)
+                val isAvatar = (liveNode != null && isAvatarLikeNode(liveNode)) ||
+                    (text.isEmpty() && desc.isNotEmpty() && obj.optString("type") == "button")
+
                 if (text.equals(query, ignoreCase = true) || desc.equals(query, ignoreCase = true)) {
-                    return id
-                }
-                if (containsMatchId == null && query.length >= 2 &&
+                    if (!isAvatar) {
+                        return id
+                    }
+                    if (exactAvatarId == null) {
+                        exactAvatarId = id
+                    }
+                } else if (query.length >= 2 &&
                     (text.contains(query, ignoreCase = true) || desc.contains(query, ignoreCase = true))
                 ) {
-                    containsMatchId = id
+                    if (!isAvatar && containsNonAvatarId == null) {
+                        containsNonAvatarId = id
+                    } else if (isAvatar && containsAvatarId == null) {
+                        containsAvatarId = id
+                    }
                 }
             }
-            containsMatchId
+            containsNonAvatarId ?: exactAvatarId ?: containsAvatarId
         } catch (e: Exception) {
             Log.e(TAG, "Failed to find node ID by label '$targetLabel'", e)
             null
@@ -484,6 +499,16 @@ class ActionExecutor(
         }
 
         return try {
+            if (cleanExpected.isNotEmpty() && isAvatarLikeNode(node)) {
+                val nonAvatarMatch = findFreshMatchForLabel(cleanExpected, allowAvatarFallback = false)
+                if (nonAvatarMatch != null && nonAvatarMatch != node) {
+                    Log.i(
+                        TAG,
+                        "$actionVerb avoided avatar node #$id; targeting row/text node for '$cleanExpected'"
+                    )
+                    return nonAvatarMatch
+                }
+            }
             if (cleanExpected.isNotEmpty() && !nodeMatchesExpectedLabel(node, cleanExpected)) {
                 val actualText = describeNodeActualText(node)
                 val freshMatch = findFreshMatchForLabel(cleanExpected)
@@ -586,32 +611,57 @@ class ActionExecutor(
         }
     }
 
-    private fun findFreshMatchForLabel(expected: String): AccessibilityNodeInfo? {
+    private fun isAvatarLikeNode(node: AccessibilityNodeInfo): Boolean {
+        val className = node.className?.toString().orEmpty()
+        val isImageClass = className.contains("ImageView", ignoreCase = true) ||
+            className.contains("ImageButton", ignoreCase = true)
+        if (!isImageClass) return false
+        val hasText = !node.text.isNullOrBlank()
+        val hasDesc = !node.contentDescription.isNullOrBlank()
+        return !hasText && hasDesc
+    }
+
+    private fun findFreshMatchForLabel(
+        expected: String,
+        allowAvatarFallback: Boolean = true
+    ): AccessibilityNodeInfo? {
         val root = service.getActiveRootSafe() ?: return null
-        var wordMatch: AccessibilityNodeInfo? = null
+        var exactAvatar: AccessibilityNodeInfo? = null
+        var wordNonAvatar: AccessibilityNodeInfo? = null
+        var wordAvatar: AccessibilityNodeInfo? = null
 
         fun search(node: AccessibilityNodeInfo?, depth: Int): AccessibilityNodeInfo? {
             if (node == null || depth > MAX_SCROLL_SEARCH_DEPTH) return null
             if (node.isVisibleToUser) {
                 val text = node.text?.toString()?.trim().orEmpty()
                 val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val isAvatar = isAvatarLikeNode(node)
                 if (text.equals(expected, ignoreCase = true) || desc.equals(expected, ignoreCase = true)) {
-                    return node
-                }
-                if (wordMatch == null &&
-                    (matchesWholePhrase(text, expected) || matchesWholePhrase(desc, expected))
-                ) {
-                    wordMatch = node
+                    if (!isAvatar) {
+                        return node
+                    }
+                    if (exactAvatar == null) {
+                        exactAvatar = node
+                    }
+                } else if (matchesWholePhrase(text, expected) || matchesWholePhrase(desc, expected)) {
+                    if (!isAvatar && wordNonAvatar == null) {
+                        wordNonAvatar = node
+                    } else if (isAvatar && wordAvatar == null) {
+                        wordAvatar = node
+                    }
                 }
             }
             for (i in 0 until node.childCount) {
-                val exact = search(node.getChild(i), depth + 1)
-                if (exact != null) return exact
+                val exactNonAvatar = search(node.getChild(i), depth + 1)
+                if (exactNonAvatar != null) return exactNonAvatar
             }
             return null
         }
 
-        return search(root, depth = 0) ?: wordMatch
+        val exactNonAvatar = search(root, depth = 0)
+        return exactNonAvatar
+            ?: wordNonAvatar
+            ?: if (allowAvatarFallback) exactAvatar ?: wordAvatar else null
     }
 
     private fun matchesWholePhrase(candidate: String, expected: String): Boolean {

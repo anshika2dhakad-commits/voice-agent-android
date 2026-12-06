@@ -59,54 +59,32 @@ class SafetyGuardTest {
 
     @Test
     fun balancedVsStrictGuardrail_behavesAsConfigured() {
-        // Pay and Uninstall always confirm in both modes
-        assertTrue(
-            SafetyGuard.shouldConfirmSensitiveAction(
-                buttonLabel = "Pay",
-                userCommand = "tap pay",
-                mode = SafetyGuard.GUARDRAIL_BALANCED
-            )
-        )
-        assertTrue(
-            SafetyGuard.shouldConfirmSensitiveAction(
-                buttonLabel = "Uninstall",
-                userCommand = "click uninstall",
-                mode = SafetyGuard.GUARDRAIL_BALANCED
-            )
-        )
+        // High-risk actions always confirm in both BALANCED and STRICT modes
+        assertTrue(SafetyGuard.shouldConfirmAction("Pay", "pay 500", GuardrailMode.BALANCED))
+        assertTrue(SafetyGuard.shouldConfirmAction("Transfer", "transfer now", GuardrailMode.BALANCED))
+        assertTrue(SafetyGuard.shouldConfirmAction("UPI", "tap upi", GuardrailMode.BALANCED))
+        assertTrue(SafetyGuard.shouldConfirmAction("Uninstall", "click uninstall", GuardrailMode.BALANCED))
+        assertTrue(SafetyGuard.shouldConfirmAction("Reset", "reset device", GuardrailMode.BALANCED))
+        assertTrue(SafetyGuard.shouldConfirmAction("Format", "format card", GuardrailMode.BALANCED))
 
-        // Balanced skips redundant confirm when immediate spoken command explicitly named it
+        // BALANCED bypasses confirmation when user explicitly authorizes the action
+        assertFalse(SafetyGuard.shouldConfirmAction("Send", "yes send it", GuardrailMode.BALANCED))
+        assertFalse(SafetyGuard.shouldConfirmAction("Send", "message hi to Anshika", GuardrailMode.BALANCED))
+        assertFalse(SafetyGuard.shouldConfirmAction("Send", "click send", GuardrailMode.BALANCED))
+        assertFalse(SafetyGuard.shouldConfirmAction("Delete", "delete it", GuardrailMode.BALANCED))
         assertFalse(
-            SafetyGuard.shouldConfirmSensitiveAction(
-                buttonLabel = "Send",
-                userCommand = "click on send",
-                mode = SafetyGuard.GUARDRAIL_BALANCED
-            )
+            SafetyGuard.shouldConfirmAction("Delete for everyone", "delete for everyone", GuardrailMode.BALANCED)
         )
-        assertFalse(
-            SafetyGuard.shouldConfirmSensitiveAction(
-                buttonLabel = "Delete for everyone",
-                userCommand = "delete for everyone",
-                mode = SafetyGuard.GUARDRAIL_BALANCED
-            )
-        )
-        // Balanced still confirms multi-step workflows
-        assertTrue(
-            SafetyGuard.shouldConfirmSensitiveAction(
-                buttonLabel = "Send",
-                userCommand = "send hi to Anshika on WhatsApp",
-                mode = SafetyGuard.GUARDRAIL_BALANCED
-            )
-        )
+        assertFalse(SafetyGuard.shouldConfirmAction("Save", "save it", GuardrailMode.BALANCED))
 
-        // Strict always confirms Send/Delete/Save
-        assertTrue(
-            SafetyGuard.shouldConfirmSensitiveAction(
-                buttonLabel = "Send",
-                userCommand = "click on send",
-                mode = SafetyGuard.GUARDRAIL_STRICT
-            )
-        )
+        // BALANCED still confirms when command did NOT explicitly authorize Send/Delete/Save
+        assertTrue(SafetyGuard.shouldConfirmAction("Send", "open whatsapp and reply ok", GuardrailMode.BALANCED))
+        assertTrue(SafetyGuard.shouldConfirmAction("Delete", "open photos and clean up", GuardrailMode.BALANCED))
+
+        // STRICT always confirms even explicit commands
+        assertTrue(SafetyGuard.shouldConfirmAction("Send", "yes send it", GuardrailMode.STRICT))
+        assertTrue(SafetyGuard.shouldConfirmAction("Delete", "delete it", GuardrailMode.STRICT))
+        assertTrue(SafetyGuard.shouldConfirmAction("Save", "save it", GuardrailMode.STRICT))
     }
 
     @Test
