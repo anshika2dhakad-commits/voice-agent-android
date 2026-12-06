@@ -73,12 +73,12 @@ class LocalCommandRouter {
         command: String,
         service: AgentAccessibilityService? = AgentAccessibilityService.instance
     ): RouteResult {
-        val trimmed = command.trim()
+        val trimmed = normalizeIncomingCommand(command)
         if (trimmed.isEmpty() || service == null) {
             return RouteResult.NotHandled
         }
 
-        val cleaned = stripPolitePrefix(trimmed)
+        val cleaned = trimmed
 
         handleRecallOrRepeat(cleaned, service)?.let { return it }
         handleRemember(cleaned, service)?.let { return it }
@@ -106,11 +106,10 @@ class LocalCommandRouter {
         command: String,
         service: AgentAccessibilityService? = AgentAccessibilityService.instance
     ): RouteResult {
-        val trimmed = command.trim()
-        if (trimmed.isEmpty() || service == null) {
+        val cleaned = normalizeIncomingCommand(command)
+        if (cleaned.isEmpty() || service == null) {
             return RouteResult.NotHandled
         }
-        val cleaned = stripPolitePrefix(trimmed)
         val resolved = PersonalMemory.resolveAliases(service, cleaned)
         return handleMultiStepPreExecution(resolved, service)
     }
@@ -976,6 +975,12 @@ class LocalCommandRouter {
         }
     }
 
+    private fun normalizeIncomingCommand(raw: String): String {
+        val trimmed = raw.trim().replace(TRAILING_PUNCTUATION_REGEX, "").trim()
+        if (trimmed.isEmpty()) return ""
+        return stripPolitePrefix(trimmed).replace(TRAILING_PUNCTUATION_REGEX, "").trim()
+    }
+
     private fun stripPolitePrefix(raw: String): String {
         var current = raw.trim()
         while (true) {
@@ -1143,8 +1148,10 @@ class LocalCommandRouter {
         )
 
         private val HOME_REGEX = Regex(
-            "^(?:(?:i\\s+want\\s+you\\s+to\\s+|please\\s+)?(?:go|go\\s+back|return|take\\s+me|back)\\s+to\\s+(?:my\\s+|the\\s+)?(?:(?:mobile|phone|device)\\s+)?home(?:\\s+screen)?|go\\s+home|home|home\\s+screen|mobile\\s+home\\s+screen|device\\s+home)$"
+            "^(?:(?:i\\s+want\\s+you\\s+to\\s+|please\\s+)?(?:go|go\\s+back|return|take\\s+me|back|exit)\\s+to\\s+(?:my\\s+|the\\s+)?(?:(?:mobile|phone|device)\\s+)?home(?:\\s+screen)?|go\\s+home|home|home\\s+screen|mobile\\s+home\\s+screen|device\\s+home)$"
         )
+
+        private val TRAILING_PUNCTUATION_REGEX = Regex("[.,?!]+$")
 
         private val CLOSE_APP_REGEX = Regex("^(?:close|exit|minimize|leave)\\s+(?:the\\s+)?(.+)$")
 

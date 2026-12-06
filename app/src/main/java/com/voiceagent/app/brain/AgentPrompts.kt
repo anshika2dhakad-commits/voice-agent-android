@@ -48,7 +48,7 @@ object AgentPrompts {
         - {"action": "go_home", "reason": "Exiting app to device home screen"}
         - {"action": "wait", "seconds": 5, "reason": "Waiting for load"}
         - {"action": "ask_user", "message": "Should I tap Save?"}
-        - {"action": "done", "message": "Entry added."}
+        - {"action": "done", "message": "<brief summary of what was accomplished>"}
 
         Batching & Rules:
         - Output ONLY raw JSON. No markdown, no code fences, no extra prose.
@@ -63,6 +63,7 @@ object AgentPrompts {
         - Do NOT ask unnecessary or repetitive questions. Only use `ask_user` when genuinely required (confirming Play Store install, choosing a login email, or confirming a sensitive action like Pay/Send/Delete/Save).
         - Never try `type` on a `btn` or `txt` node—only `type` on `in` nodes. If a Search bar is shown as `btn`, `click` it first so the editable `in` field opens.
         - Never repeat a `click(#id)`, `type(#id)`, or `scroll` that FAILED in Step History—choose a different node, scroll, or use Search instead.
+        - For "done", briefly state what was actually accomplished for the user's goal.
         - Check Recent Notes & User Memory FIRST before opening Clock, Calendar, or other apps—if the user asks about a saved schedule, reminder, or personal fact found there, answer immediately with `done`.
         - Always strictly obey the user's latest reply. Never assume a condition changed unless the screen or user explicitly confirms it.
     """.trimIndent()

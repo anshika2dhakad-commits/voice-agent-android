@@ -9,9 +9,11 @@ import android.media.MediaRecorder
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.SystemClock
+import android.provider.ContactsContract
 import android.util.Base64
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.voiceagent.app.memory.PersonalMemory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -59,6 +61,12 @@ class FastSttManager(private val context: Context) {
 
     @Volatile
     private var activeRecorder: AudioRecord? = null
+
+    @Volatile
+    private var cachedContactNames: List<String> = emptyList()
+
+    @Volatile
+    private var contactCacheTimestampMs: Long = 0L
 
     /**
      * Records one utterance with smart silence detection and transcribes via fastest available cloud tier.
@@ -293,7 +301,8 @@ class FastSttManager(private val context: Context) {
         wavBytes: ByteArray
     ): TierAttempt {
         currentCoroutineContext().ensureActive()
-        val requestBody = MultipartBody.Builder()
+        val promptHint = buildWhisperPromptHint()
+        val requestBodyBuilder = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart(
                 "file",
@@ -303,7 +312,10 @@ class FastSttManager(private val context: Context) {
             .addFormDataPart("model", model)
             .addFormDataPart("language", "en")
             .addFormDataPart("response_format", "json")
-            .build()
+        if (promptHint.isNotEmpty()) {
+            requestBodyBuilder.addFormDataPart("prompt", promptHint)
+        }
+        val requestBody = requestBodyBuilder.build()
 
         val request = Request.Builder()
             .url(GROQ_STT_URL)
@@ -538,6 +550,89 @@ class FastSttManager(private val context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
+    private fun buildWhisperPromptHint(): String {
+        val seenLower = HashSet<String>()
+        val selected = mutableListOf<String>()
+        var totalChars = 0
+
+        fun tryAppendTerm(rawTerm: String): Boolean {
+            val clean = rawTerm.trim().replace(Regex("[,\\r\\n]+"), " ").replace(Regex("\\s+"), " ").trim()
+            if (clean.length < 2) return true
+            val key = clean.lowercase()
+            if (!seenLower.add(key)) return true
+            val separatorLen = if (selected.isEmpty()) 0 else 2
+            if (totalChars + separatorLen + clean.length > MAX_WHISPER_PROMPT_CHARS) {
+                return false
+            }
+            selected.add(clean)
+            totalChars += separatorLen + clean.length
+            return true
+        }
+
+        for (appHint in DEFAULT_WHISPER_APP_HINTS) {
+            if (!tryAppendTerm(appHint)) break
+        }
+
+        val aliases = try {
+            PersonalMemory.loadAll(appContext)
+        } catch (e: Exception) {
+            Log.w(TAG, "PersonalMemory load skipped for Whisper prompt: ${e.message}")
+            emptyMap()
+        }
+        for ((aliasKey, aliasVal) in aliases) {
+            if (!tryAppendTerm(aliasVal)) break
+            if (!tryAppendTerm(aliasKey)) break
+        }
+
+        for (contactName in loadCachedContactNames()) {
+            if (!tryAppendTerm(contactName)) break
+        }
+
+        return selected.joinToString(", ")
+    }
+
+    private fun loadCachedContactNames(): List<String> {
+        val hasContacts = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasContacts) {
+            return emptyList()
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        val cached = cachedContactNames
+        if (cached.isNotEmpty() && (now - contactCacheTimestampMs) < CONTACT_CACHE_TTL_MS) {
+            return cached
+        }
+
+        val names = mutableListOf<String>()
+        try {
+            appContext.contentResolver.query(
+                ContactsContract.Contacts.CONTENT_URI,
+                arrayOf(ContactsContract.Contacts.DISPLAY_NAME_PRIMARY),
+                "${ContactsContract.Contacts.DISPLAY_NAME_PRIMARY} IS NOT NULL",
+                null,
+                "${ContactsContract.Contacts.STARRED} DESC, ${ContactsContract.Contacts.DISPLAY_NAME_PRIMARY} ASC"
+            )?.use { cursor ->
+                val idx = cursor.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME_PRIMARY)
+                if (idx >= 0) {
+                    while (cursor.moveToNext() && names.size < MAX_PROMPT_CONTACTS) {
+                        val name = cursor.getString(idx)?.trim().orEmpty()
+                        if (name.length >= 2) {
+                            names.add(name)
+                        }
+                    }
+                }
+            }
+            cachedContactNames = names
+            contactCacheTimestampMs = now
+        } catch (e: Exception) {
+            Log.w(TAG, "Contact name caching for Whisper prompt skipped: ${e.message}")
+        }
+        return names
+    }
+
     private fun isOnline(): Boolean {
         return try {
             val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -569,6 +664,10 @@ class FastSttManager(private val context: Context) {
         private const val BASE_SPEECH_RMS_THRESHOLD = 420.0
         private const val MAX_ADAPTIVE_THRESHOLD = 1_100.0
         private const val MIN_VALID_PCM_BYTES = 3_200 // >= 100ms of 16kHz 16-bit mono audio
+        private const val MAX_WHISPER_PROMPT_CHARS = 195
+        private const val MAX_PROMPT_CONTACTS = 25
+        private const val CONTACT_CACHE_TTL_MS = 10 * 60_000L
+        private val DEFAULT_WHISPER_APP_HINTS = listOf("Khatabook", "WhatsApp", "Keep Notes", "Photos")
 
         private const val GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
         private const val GROQ_MODEL_TURBO = "whisper-large-v3-turbo"
