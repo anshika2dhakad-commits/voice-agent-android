@@ -59,20 +59,26 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.voiceagent.app.accessibility.AgentAccessibilityService
 import com.voiceagent.app.brain.AgentController
+import com.voiceagent.app.knowledge.DocumentVault
+import com.voiceagent.app.knowledge.VaultDocument
 import com.voiceagent.app.memory.CustomRoutine
 import com.voiceagent.app.memory.LearnedSkill
 import com.voiceagent.app.memory.PersonalMemory
 import com.voiceagent.app.memory.RoutineManager
 import com.voiceagent.app.memory.SkillCache
 import com.voiceagent.app.notifications.AgentNotificationListener
+import com.voiceagent.app.safety.SafetyGuard
 import com.voiceagent.app.voice.FloatingOverlayService
 import com.voiceagent.app.voice.VoiceManager
 import com.voiceagent.app.voice.WakeModelState
 import com.voiceagent.app.voice.WakeWordManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -83,6 +89,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SafetyGuard.init(this)
+        lifecycleScope.launch(Dispatchers.IO) {
+            DocumentVault.init(this@MainActivity)
+            _vaultDocuments.value = DocumentVault.listDocuments(this@MainActivity)
+        }
+        handleIncomingIntent(intent)
         setContent {
             MaterialTheme {
                 Surface(
@@ -91,6 +103,58 @@ class MainActivity : ComponentActivity() {
                 ) {
                     VoiceAgentScreen(agentController = AgentController.instance)
                 }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null || intent.action != Intent.ACTION_SEND) return
+
+        val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+        }
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty().trim()
+        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty().trim()
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            DocumentVault.init(this@MainActivity)
+            val outcome = when {
+                streamUri != null -> DocumentVault.ingestUri(this@MainActivity, streamUri)
+                sharedText.isNotBlank() -> DocumentVault.ingestText(
+                    context = this@MainActivity,
+                    title = subject.ifEmpty { "Shared Note" },
+                    rawText = sharedText,
+                    sourceType = "text"
+                )
+                else -> null
+            }
+            if (outcome != null) {
+                _vaultDocuments.value = DocumentVault.listDocuments(this@MainActivity)
+                _vaultStatusMessage.value = outcome.message
+            }
+        }
+    }
+
+    companion object {
+        private val _vaultDocuments = MutableStateFlow<List<VaultDocument>>(emptyList())
+        val vaultDocumentsFlow = _vaultDocuments.asStateFlow()
+
+        private val _vaultStatusMessage = MutableStateFlow("")
+        val vaultStatusFlow = _vaultStatusMessage.asStateFlow()
+
+        fun updateVaultState(documents: List<VaultDocument>, status: String? = null) {
+            _vaultDocuments.value = documents
+            if (status != null) {
+                _vaultStatusMessage.value = status
             }
         }
     }
@@ -165,16 +229,44 @@ private fun VoiceAgentScreen(agentController: AgentController) {
     val learnedSkills by SkillCache.skillsFlow.collectAsStateWithLifecycle()
     val personalMemories by PersonalMemory.memoryFlow.collectAsStateWithLifecycle()
     val customRoutines by RoutineManager.routinesFlow.collectAsStateWithLifecycle()
+    val vaultDocuments by MainActivity.vaultDocumentsFlow.collectAsStateWithLifecycle()
+    val vaultStatus by MainActivity.vaultStatusFlow.collectAsStateWithLifecycle()
 
     var memorySectionExpanded by remember { mutableStateOf(false) }
+    var vaultSectionExpanded by remember { mutableStateOf(false) }
     var showSkillsList by remember { mutableStateOf(false) }
     var showAddRoutineDialog by remember { mutableStateOf(false) }
+
+    var excludedFoldersInput by remember(context) {
+        mutableStateOf(SafetyGuard.getExcludedFolders(context).joinToString(", "))
+    }
+    var redactedKeywordsInput by remember(context) {
+        mutableStateOf(SafetyGuard.getCustomRedactedKeywords(context).joinToString(", "))
+    }
+
+    val documentPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                DocumentVault.init(context)
+                val outcome = DocumentVault.ingestUri(context, uri)
+                MainActivity.updateVaultState(
+                    documents = DocumentVault.listDocuments(context),
+                    status = outcome.message
+                )
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             SkillCache.loadSkills(context)
             PersonalMemory.loadAll(context)
             RoutineManager.loadRoutines(context)
+            SafetyGuard.init(context)
+            DocumentVault.init(context)
+            MainActivity.updateVaultState(DocumentVault.listDocuments(context))
         }
     }
 
@@ -812,6 +904,43 @@ private fun VoiceAgentScreen(agentController: AgentController) {
             }
         )
 
+        DocumentVaultAndPrivacySection(
+            expanded = vaultSectionExpanded,
+            onToggleExpanded = { vaultSectionExpanded = !vaultSectionExpanded },
+            documents = vaultDocuments,
+            vaultStatus = vaultStatus,
+            onAddDocument = {
+                documentPickerLauncher.launch(arrayOf("application/pdf", "image/*", "text/*"))
+            },
+            onDeleteDocument = { docId ->
+                scope.launch(Dispatchers.IO) {
+                    DocumentVault.deleteDocument(context, docId)
+                    MainActivity.updateVaultState(
+                        documents = DocumentVault.listDocuments(context),
+                        status = "Removed document from vault."
+                    )
+                }
+            },
+            excludedFoldersText = excludedFoldersInput,
+            onExcludedFoldersChange = { excludedFoldersInput = it },
+            redactedKeywordsText = redactedKeywordsInput,
+            onRedactedKeywordsChange = { redactedKeywordsInput = it },
+            onSavePrivacyRules = {
+                SafetyGuard.setExcludedFolders(
+                    context,
+                    SafetyGuard.parseCommaSeparated(excludedFoldersInput)
+                )
+                SafetyGuard.setCustomRedactedKeywords(
+                    context,
+                    SafetyGuard.parseCommaSeparated(redactedKeywordsInput)
+                )
+                MainActivity.updateVaultState(
+                    documents = vaultDocuments,
+                    status = "Privacy guardrails saved."
+                )
+            }
+        )
+
         HorizontalDivider()
 
         OutlinedButton(
@@ -1031,6 +1160,130 @@ private fun MemoryAndShortcutsSection(
                             Text(text = "Delete")
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DocumentVaultAndPrivacySection(
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    documents: List<VaultDocument>,
+    vaultStatus: String,
+    onAddDocument: () -> Unit,
+    onDeleteDocument: (String) -> Unit,
+    excludedFoldersText: String,
+    onExcludedFoldersChange: (String) -> Unit,
+    redactedKeywordsText: String,
+    onRedactedKeywordsChange: (String) -> Unit,
+    onSavePrivacyRules: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Document Vault & Privacy Guardrails",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "${documents.size} saved docs",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                TextButton(onClick = onToggleExpanded) {
+                    Text(if (expanded) "Hide" else "Manage")
+                }
+            }
+
+            if (expanded) {
+                Button(
+                    onClick = onAddDocument,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Add Document (PDF / Image / Text)")
+                }
+
+                if (vaultStatus.isNotBlank()) {
+                    Text(
+                        text = vaultStatus,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                if (documents.isEmpty()) {
+                    Text(
+                        text = "No documents saved yet. Tap Add Document or Share any PDF, screenshot, or text to Jarvis.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    documents.forEach { doc ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = doc.title,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = "${doc.sourceType.uppercase()} - ${doc.chunks.size} chunks",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            TextButton(onClick = { onDeleteDocument(doc.id) }) {
+                                Text("Delete")
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+
+                OutlinedTextField(
+                    value = excludedFoldersText,
+                    onValueChange = onExcludedFoldersChange,
+                    label = { Text("Excluded Folders (comma-separated)") },
+                    placeholder = { Text("Private, Banking, Passwords, Secret") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = redactedKeywordsText,
+                    onValueChange = onRedactedKeywordsChange,
+                    label = { Text("Custom Redacted Keywords (comma-separated)") },
+                    placeholder = { Text("account number, secretCode") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedButton(
+                    onClick = onSavePrivacyRules,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Save Privacy Rules")
                 }
             }
         }

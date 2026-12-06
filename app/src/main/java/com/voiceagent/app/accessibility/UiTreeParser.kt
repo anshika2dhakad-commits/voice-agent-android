@@ -3,6 +3,7 @@
 import android.os.Build
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
+import com.voiceagent.app.safety.SafetyGuard
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -237,12 +238,13 @@ class UiTreeParser {
     }
 
     private fun sanitizeField(raw: String?): String {
-        return raw.orEmpty()
+        val cleaned = raw.orEmpty()
             .replace('\n', ' ')
             .replace('\r', ' ')
             .replace('|', ' ')
             .replace(WHITESPACE_REGEX, " ")
             .trim()
+        return if (cleaned.isEmpty()) "" else SafetyGuard.redactSensitiveText(cleaned)
     }
 
     private fun recycleSafely(node: AccessibilityNodeInfo) {

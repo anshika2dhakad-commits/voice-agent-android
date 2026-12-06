@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Log
 import com.voiceagent.app.accessibility.AgentAccessibilityService
+import com.voiceagent.app.knowledge.DocumentVault
 import com.voiceagent.app.memory.PersonalMemory
 import com.voiceagent.app.memory.SkillCache
 import com.voiceagent.app.memory.SkillMatch
@@ -367,25 +368,17 @@ class AgentController(
         if (!isActive) return
 
         if (localResult is RouteResult.Handled) {
-            val line = "Step 0 [local] [OK]: ${localResult.message}"
-            Log.i(TAG, line)
-            appendLog(line)
-            if (!isMetaRecallCommand(rawGoal)) {
-                PersonalMemory.recordInteraction(
-                    context = service,
-                    query = rawGoal,
-                    answer = localResult.message,
-                    cacheable = false
-                )
-            }
-            _uiState.update {
-                it.copy(
-                    isRunning = false,
-                    statusText = localResult.message,
-                    shortStatus = localResult.message
-                )
-            }
-            _events.tryEmit(AgentEvent.Done(localResult.message))
+            finishHandledGoal(rawGoal, localResult.message, service, stepLabel = "Step 0 [local]")
+            return
+        }
+
+        if (LocalCommandRouter.isDocumentVaultQuery(rawGoal)) {
+            handleDocumentVaultQuestion(apiKey, rawGoal, service)
+            return
+        }
+
+        if (LocalCommandRouter.isScreenSummaryCommand(rawGoal)) {
+            handleRedactedScreenSummary(apiKey, service)
             return
         }
 
@@ -721,7 +714,7 @@ class AgentController(
 
                 val recentNotes = PersonalMemory.getRecentNotes(service, limit = 5).map { it.text }
                 val memorySummary = PersonalMemory.buildPromptSummary(service)
-                val userPrompt = AgentPrompts.buildUserPrompt(
+                val rawPrompt = AgentPrompts.buildUserPrompt(
                     goal = goal,
                     stepHistory = stepHistory,
                     compactScreen = compactScreen,
@@ -729,6 +722,7 @@ class AgentController(
                     userMemorySummary = memorySummary,
                     recentNotes = recentNotes
                 )
+                val userPrompt = SafetyGuard.redactSensitiveText(rawPrompt, service)
 
                 updateStatus("Step $step/$MAX_STEPS: Thinking...", "Thinking...")
                 val brainMode = readBrainMode(service)
@@ -816,17 +810,147 @@ class AgentController(
         }
     }
 
+    private fun finishHandledGoal(
+        rawGoal: String,
+        message: String,
+        context: Context,
+        stepLabel: String
+    ) {
+        val line = "$stepLabel [OK]: $message"
+        Log.i(TAG, line)
+        appendLog(line)
+        if (!isMetaRecallCommand(rawGoal)) {
+            PersonalMemory.recordInteraction(
+                context = context,
+                query = rawGoal,
+                answer = message,
+                cacheable = false
+            )
+        }
+        _uiState.update {
+            it.copy(
+                isRunning = false,
+                statusText = message,
+                shortStatus = message
+            )
+        }
+        _events.tryEmit(AgentEvent.Done(message))
+    }
+
+    private suspend fun CoroutineScope.handleDocumentVaultQuestion(
+        apiKey: String,
+        rawGoal: String,
+        service: AgentAccessibilityService
+    ) {
+        updateStatus("Searching Document Vault...", "Searching docs...")
+        val snippets = DocumentVault.searchChunks(service, rawGoal, topK = 3)
+        if (snippets.isEmpty()) {
+            finishHandledGoal(
+                rawGoal = rawGoal,
+                message = "I couldn't find anything matching that in your saved documents.",
+                context = service,
+                stepLabel = "Step 0 [vault]"
+            )
+            return
+        }
+
+        val contextBlock = snippets.mapIndexed { idx, s ->
+            "[Source ${idx + 1}: ${s.documentTitle} (${s.sourceType})]\n${s.text}"
+        }.joinToString("\n\n")
+
+        val safePrompt = SafetyGuard.redactSensitiveText(
+            "Question: $rawGoal\n\nSaved Document Excerpts:\n$contextBlock",
+            service
+        )
+
+        val brainMode = readBrainMode(service)
+        updateStatus("Answering from Document Vault...", "Reading docs...")
+        when (val result = requestNextBrainTurn(
+            geminiApiKey = apiKey,
+            userPrompt = safePrompt,
+            geminiModels = GeminiClient.DEFAULT_FALLBACK_MODELS,
+            brainMode = brainMode,
+            systemPrompt = VAULT_QA_SYSTEM_PROMPT
+        )) {
+            is BrainTurnResult.Error -> finishWithError(result.message)
+            is BrainTurnResult.Success -> {
+                val doneAction = AgentPrompts.parseActions(result.rawJson)
+                    .filterIsInstance<AgentAction.Done>()
+                    .firstOrNull()
+                val doneMsg = if (doneAction != null && doneAction.message.isNotBlank()) {
+                    doneAction.message
+                } else {
+                    "From ${snippets.first().documentTitle}: ${snippets.first().text.take(180)}"
+                }
+                finishHandledGoal(
+                    rawGoal = rawGoal,
+                    message = doneMsg,
+                    context = service,
+                    stepLabel = "Step 1 [vault, ${result.providerLabel}]"
+                )
+            }
+        }
+    }
+
+    private suspend fun CoroutineScope.handleRedactedScreenSummary(
+        apiKey: String,
+        service: AgentAccessibilityService
+    ) {
+        updateStatus("Reading screen safely...", "Summarizing...")
+        val rawScreen = service.getFastScreenSnapshot()
+        if (rawScreen.isBlank()) {
+            finishHandledGoal(
+                rawGoal = "Summarize this screen",
+                message = "Screen text is unavailable or hidden by Privacy Guardrails.",
+                context = service,
+                stepLabel = "Step 0 [privacy]"
+            )
+            return
+        }
+
+        val redactedScreen = SafetyGuard.redactSensitiveText(rawScreen, service)
+        val prompt = "Screen Elements (redacted):\n$redactedScreen"
+        val brainMode = readBrainMode(service)
+
+        when (val result = requestNextBrainTurn(
+            geminiApiKey = apiKey,
+            userPrompt = prompt,
+            geminiModels = GeminiClient.DEFAULT_FALLBACK_MODELS,
+            brainMode = brainMode,
+            systemPrompt = SCREEN_SUMMARY_SYSTEM_PROMPT
+        )) {
+            is BrainTurnResult.Error -> finishWithError(result.message)
+            is BrainTurnResult.Success -> {
+                val doneAction = AgentPrompts.parseActions(result.rawJson)
+                    .filterIsInstance<AgentAction.Done>()
+                    .firstOrNull()
+                val summary = if (doneAction != null && doneAction.message.isNotBlank()) {
+                    doneAction.message
+                } else {
+                    "Screen summarized."
+                }
+                finishHandledGoal(
+                    rawGoal = "Summarize this screen",
+                    message = summary,
+                    context = service,
+                    stepLabel = "Step 1 [summary, ${result.providerLabel}]"
+                )
+            }
+        }
+    }
+
     private suspend fun requestNextBrainTurn(
         geminiApiKey: String,
         userPrompt: String,
         geminiModels: List<String>,
-        brainMode: String
+        brainMode: String,
+        systemPrompt: String = AgentPrompts.SYSTEM_PROMPT
     ): BrainTurnResult {
         if (brainMode == BRAIN_MODE_ULTRA_FAST) {
             if (currentGroqApiKey.isNotEmpty()) {
                 when (val groqResult = groqClient.generateAction(
                     apiKey = currentGroqApiKey,
-                    systemPrompt = AgentPrompts.SYSTEM_PROMPT,
+                    systemPrompt = systemPrompt,
                     userPrompt = userPrompt,
                     models = listOf(GroqClient.MODEL_FAST_20B, GroqClient.MODEL_ACCURATE_120B)
                 )) {
@@ -848,7 +972,7 @@ class AgentController(
             val geminiStartMs = SystemClock.elapsedRealtime()
             return when (val geminiResult = geminiClient.generateAction(
                 apiKey = geminiApiKey,
-                systemPrompt = AgentPrompts.SYSTEM_PROMPT,
+                systemPrompt = systemPrompt,
                 userPrompt = userPrompt,
                 models = geminiModels
             )) {
@@ -868,7 +992,7 @@ class AgentController(
         if (currentGroqApiKey.isNotEmpty()) {
             when (val groq120 = groqClient.generateAction(
                 apiKey = currentGroqApiKey,
-                systemPrompt = AgentPrompts.SYSTEM_PROMPT,
+                systemPrompt = systemPrompt,
                 userPrompt = userPrompt,
                 models = listOf(GroqClient.MODEL_ACCURATE_120B)
             )) {
@@ -889,7 +1013,7 @@ class AgentController(
             val geminiStartMs = SystemClock.elapsedRealtime()
             when (val geminiResult = geminiClient.generateAction(
                 apiKey = geminiApiKey,
-                systemPrompt = AgentPrompts.SYSTEM_PROMPT,
+                systemPrompt = systemPrompt,
                 userPrompt = userPrompt,
                 models = geminiModels
             )) {
@@ -910,7 +1034,7 @@ class AgentController(
         if (currentGroqApiKey.isNotEmpty()) {
             when (val groq20 = groqClient.generateAction(
                 apiKey = currentGroqApiKey,
-                systemPrompt = AgentPrompts.SYSTEM_PROMPT,
+                systemPrompt = systemPrompt,
                 userPrompt = userPrompt,
                 models = listOf(GroqClient.MODEL_FAST_20B)
             )) {
@@ -1455,5 +1579,15 @@ class AgentController(
             "confirm ",
             "go ahead"
         )
+
+        private const val VAULT_QA_SYSTEM_PROMPT =
+            """You answer questions strictly using ONLY the provided Saved Document Excerpts.
+Reply ONLY with valid JSON: {"actions":[{"action":"done","message":"your concise 1-2 sentence spoken answer citing the source document title"}]}.
+Do NOT invent or assume facts outside the excerpts. If the excerpts don't answer the question, state that clearly."""
+
+        private const val SCREEN_SUMMARY_SYSTEM_PROMPT =
+            """Summarize what is currently displayed in the provided redacted Android screen elements in 1-2 concise spoken sentences.
+Reply ONLY with valid JSON: {"actions":[{"action":"done","message":"your 1-2 sentence spoken summary"}]}.
+Ignore [REDACTED] tokens naturally without trying to guess hidden values."""
     }
 }

@@ -1,6 +1,7 @@
 package com.voiceagent.app.brain
 
 import android.Manifest
+import android.app.NotificationManager
 import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
@@ -20,6 +21,9 @@ import android.util.Log
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.voiceagent.app.accessibility.AgentAccessibilityService
+import com.voiceagent.app.knowledge.DocumentVault
+import com.voiceagent.app.knowledge.FileOpenOutcome
+import com.voiceagent.app.knowledge.FileSearchManager
 import com.voiceagent.app.memory.PersonalMemory
 import com.voiceagent.app.memory.RoutineManager
 import com.voiceagent.app.memory.SkillCache
@@ -121,6 +125,8 @@ class LocalCommandRouter {
     ): RouteResult {
         val lower = command.lowercase().replace(Regex("\\s+"), " ")
         handlePlayStoreSearch(command, service)?.let { return it }
+        handleFileSearch(command, service)?.let { return it }
+        handleDoNotDisturb(lower, service)?.let { return it }
         handleOfflineInfo(lower, service)?.let { return it }
 
         val isMultiStep = lower.contains(" and ") || lower.contains(" then ") || lower.contains(",")
@@ -130,6 +136,49 @@ class LocalCommandRouter {
             handleLayer2(command, lower, service)?.let { return it }
         }
         return RouteResult.NotHandled
+    }
+
+    private suspend fun handleFileSearch(
+        command: String,
+        context: Context
+    ): RouteResult? {
+        val query = FileSearchManager.parseFileSearchCommand(command) ?: return null
+        return when (val outcome = FileSearchManager.searchAndOpen(context, query)) {
+            is FileOpenOutcome.Opened -> RouteResult.Handled("Opened ${outcome.file.displayName}.")
+            is FileOpenOutcome.NotFound -> RouteResult.Handled(outcome.reason)
+        }
+    }
+
+    private fun handleDoNotDisturb(
+        lower: String,
+        context: Context
+    ): RouteResult? {
+        val enableDnd = classifyDndCommand(lower) ?: return null
+        return try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return RouteResult.Handled("Notification service is unavailable on this device.")
+            if (!nm.isNotificationPolicyAccessGranted) {
+                launchIntent(
+                    context = context,
+                    intent = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS),
+                    successMessage = "Please enable Do Not Disturb access for me first.",
+                    actionLabel = "open DND policy access settings"
+                )
+            } else {
+                val filter = if (enableDnd) {
+                    NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                } else {
+                    NotificationManager.INTERRUPTION_FILTER_ALL
+                }
+                nm.setInterruptionFilter(filter)
+                RouteResult.Handled(
+                    if (enableDnd) "Turned on Do Not Disturb." else "Turned off Do Not Disturb."
+                )
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to update Do Not Disturb state", e)
+            RouteResult.Handled("Could not change Do Not Disturb on this device.")
+        }
     }
 
     private fun handleRecallOrRepeat(
@@ -159,6 +208,9 @@ class LocalCommandRouter {
         }
 
         if (RECALL_QUERY_REGEX.containsMatchIn(lower)) {
+            if (isDocumentVaultQuery(command) && DocumentVault.searchChunks(context, command, 1).isNotEmpty()) {
+                return null
+            }
             val allNotes = PersonalMemory.loadNotes(context)
             if (lower in LIST_NOTES_PHRASES) {
                 if (allNotes.isNotEmpty()) {
@@ -396,17 +448,17 @@ class LocalCommandRouter {
         lower: String,
         context: Context
     ): RouteResult? {
-        val (action, message) = when (lower) {
-            "open settings", "settings" ->
-                Settings.ACTION_SETTINGS to "Opened Settings."
-            "wifi settings", "open wifi settings", "wi-fi settings", "open wi-fi settings" ->
-                Settings.ACTION_WIFI_SETTINGS to "Opened Wi-Fi Settings."
-            "bluetooth settings", "open bluetooth settings" ->
-                Settings.ACTION_BLUETOOTH_SETTINGS to "Opened Bluetooth Settings."
-            else -> return null
+        val (action, message) = classifySystemSettingAction(lower) ?: return null
+        val intent = Intent(action)
+        if (action == ACTION_TETHER_SETTINGS && intent.resolveActivity(context.packageManager) == null) {
+            return launchIntent(
+                context,
+                Intent(Settings.ACTION_WIRELESS_SETTINGS),
+                message,
+                "open wireless settings fallback for '$lower'"
+            )
         }
-
-        return launchIntent(context, Intent(action), message, "open settings for '$lower'")
+        return launchIntent(context, intent, message, "open settings for '$lower'")
     }
 
     private fun handleOfflineInfo(
@@ -1051,19 +1103,7 @@ class LocalCommandRouter {
     }
 
     private fun normalizeIncomingCommand(raw: String): String {
-        val trimmed = raw.trim().replace(TRAILING_PUNCTUATION_REGEX, "").trim()
-        if (trimmed.isEmpty()) return ""
-        return stripPolitePrefix(trimmed).replace(TRAILING_PUNCTUATION_REGEX, "").trim()
-    }
-
-    private fun stripPolitePrefix(raw: String): String {
-        var current = raw.trim()
-        while (true) {
-            val next = POLITE_PREFIX_REGEX.replaceFirst(current, "").trim()
-            if (next == current || next.isEmpty()) break
-            current = next
-        }
-        return current
+        return normalizeCommandText(raw)
     }
 
     private fun wantsFreshRefresh(command: String): Boolean {
@@ -1078,9 +1118,87 @@ class LocalCommandRouter {
         private const val PREFS_NAME = "voice_agent_prefs"
         private const val KEY_CUSTOM_WAKE_WORD = "custom_wake_word"
         private const val DEFAULT_WAKE_WORD = "hey nova"
+        private const val ACTION_TETHER_SETTINGS = "android.settings.TETHER_SETTINGS"
         private const val APP_LAUNCH_SETTLE_MS = 1200L
         private const val ROUTINE_STEP_DELAY_MS = 250L
         private const val MULTI_SCROLL_DELAY_MS = 400L
+
+        /**
+         * Normalizes a voice command by trimming, removing trailing punctuation, and stripping wake prefixes.
+         */
+        fun normalizeCommandText(raw: String): String {
+            val trimmed = raw.trim().replace(TRAILING_PUNCTUATION_REGEX, "").trim()
+            if (trimmed.isEmpty()) return ""
+            var current = trimmed
+            while (true) {
+                val next = POLITE_PREFIX_REGEX.replaceFirst(current, "").trim()
+                if (next == current || next.isEmpty()) break
+                current = next
+            }
+            return current.replace(TRAILING_PUNCTUATION_REGEX, "").trim()
+        }
+
+        /**
+         * Classifies local system panel voice commands into `(SettingsAction, SpokenResponse)`.
+         */
+        fun classifySystemSettingAction(lower: String): Pair<String, String>? {
+            val clean = lower.trim().trimEnd('.', ',', '?', '!').trim()
+            return when (clean) {
+                "open settings", "settings" ->
+                    Settings.ACTION_SETTINGS to "Opened Settings."
+                "wifi settings", "open wifi settings", "wi-fi settings", "open wi-fi settings", "show wifi settings" ->
+                    Settings.ACTION_WIFI_SETTINGS to "Opened Wi-Fi Settings."
+                "bluetooth settings", "open bluetooth settings", "show bluetooth settings" ->
+                    Settings.ACTION_BLUETOOTH_SETTINGS to "Opened Bluetooth Settings."
+                "hotspot settings", "open hotspot settings", "tethering settings",
+                "open tethering settings", "mobile hotspot settings" ->
+                    ACTION_TETHER_SETTINGS to "Opened Hotspot Settings."
+                "display settings", "open display settings", "screen settings", "brightness settings" ->
+                    Settings.ACTION_DISPLAY_SETTINGS to "Opened Display Settings."
+                "sound settings", "open sound settings", "volume settings", "audio settings" ->
+                    Settings.ACTION_SOUND_SETTINGS to "Opened Sound Settings."
+                else -> null
+            }
+        }
+
+        /**
+         * Returns `true` to turn on Do Not Disturb, `false` to turn off, or `null` if unrelated.
+         */
+        fun classifyDndCommand(lower: String): Boolean? {
+            return when (lower.trim().trimEnd('.', ',', '?', '!').trim()) {
+                "turn on do not disturb", "enable do not disturb", "do not disturb on",
+                "turn on dnd", "dnd on" -> true
+                "turn off do not disturb", "disable do not disturb", "do not disturb off",
+                "turn off dnd", "dnd off" -> false
+                else -> null
+            }
+        }
+
+        /**
+         * Returns true when [command] asks for a 1-step summary of the current screen.
+         */
+        fun isScreenSummaryCommand(command: String): Boolean {
+            val clean = normalizeCommandText(command).lowercase()
+            return clean in setOf(
+                "summarize this screen",
+                "summarize the screen",
+                "summarize screen",
+                "what is on my screen",
+                "what's on my screen",
+                "whats on my screen",
+                "read this screen",
+                "describe this screen"
+            )
+        }
+
+        /**
+         * Returns true when [command] queries the local Document Vault.
+         */
+        fun isDocumentVaultQuery(command: String): Boolean {
+            val clean = normalizeCommandText(command).lowercase()
+            if (clean.isEmpty()) return false
+            return VAULT_QUERY_REGEX.containsMatchIn(clean)
+        }
 
         private fun parseScrollCount(rawToken: String): Int? {
             return when (rawToken.trim().lowercase()) {
@@ -1180,8 +1298,14 @@ class LocalCommandRouter {
             if (lower.isEmpty()) return false
             if (lower.contains(" and ") || lower.contains(" then ")) return false
             if (isStorageQuery(lower)) return false
+            if (isScreenSummaryCommand(lower) || isDocumentVaultQuery(lower)) return false
             return READ_ONLY_QUERY_REGEX.containsMatchIn(lower)
         }
+
+        private val VAULT_QUERY_REGEX = Regex(
+            "\\b(?:what\\s+did\\s+my\\s+(?:notes?|documents?|pdfs?)\\s+say|check\\s+my\\s+saved\\s+(?:document|doc|pdf|notes?)|in\\s+my\\s+(?:saved\\s+)?(?:pdf|document|doc|notes?)|from\\s+my\\s+(?:saved\\s+)?(?:pdf|document|vault|notes?)|document\\s+vault|my\\s+saved\\s+pdf)\\b",
+            RegexOption.IGNORE_CASE
+        )
 
         private val POLITE_PREFIX_REGEX = Regex(
             "^(?:hey\\s+jarvis|ok\\s+jarvis|jarvis|please|can\\s+you|could\\s+you|would\\s+you|tell\\s+me)\\b[,:\\s]*",

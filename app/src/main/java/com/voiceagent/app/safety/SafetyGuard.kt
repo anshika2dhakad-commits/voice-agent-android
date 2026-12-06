@@ -1,9 +1,30 @@
 package com.voiceagent.app.safety
 
+import android.content.Context
+import android.util.Log
+
 /**
- * Privacy and high-stakes action guardrails for Phase 4.
+ * Privacy and high-stakes action guardrails for Phase 4 and Phase 10.
  */
 object SafetyGuard {
+
+    private const val TAG = "VoiceAgent"
+    private const val PREFS_NAME = "voice_agent_prefs"
+    private const val KEY_EXCLUDED_FOLDERS = "privacy_excluded_folders"
+    private const val KEY_REDACTED_KEYWORDS = "privacy_redacted_keywords"
+
+    val DEFAULT_EXCLUDED_FOLDERS: List<String> = listOf(
+        "Private",
+        "Banking",
+        "Passwords",
+        "Secret"
+    )
+
+    @Volatile
+    private var cachedExcludedFolders: List<String> = DEFAULT_EXCLUDED_FOLDERS
+
+    @Volatile
+    private var cachedCustomKeywords: List<String> = emptyList()
 
     private val BLOCKED_PACKAGES: Set<String> = setOf(
         // UPI & Banking
@@ -39,6 +60,53 @@ object SafetyGuard {
         RegexOption.IGNORE_CASE
     )
 
+    // OTP / Verification code / PIN followed by digits: e.g. "OTP is 482910", "PIN: 1234"
+    private val OTP_AFTER_LABEL_REGEX: Regex = Regex(
+        "(\\b(?:otp|one[-\\s]?time\\s+pass(?:word|code)|verification\\s+code|security\\s+code|auth(?:entication)?\\s+code|passcode|m?pin|upi\\s+pin|secret\\s+code|login\\s+code)\\b(?:\\s+(?:is|number|no\\.?|code))?\\s*(?:[:=#\\-])?\\s*)(\\d{4,6})\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Digits followed by OTP/verification phrasing: e.g. "482910 is your OTP"
+    private val OTP_BEFORE_LABEL_REGEX: Regex = Regex(
+        "\\b(\\d{4,6})(\\s+(?:is\\s+(?:your|the)|for\\s+(?:your|the)|-)\\s+(?:otp|one[-\\s]?time\\s+pass(?:word|code)|verification\\s+code|security\\s+code|passcode|m?pin)\\b)",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Indian Aadhaar number: 12 digits optionally grouped 4-4-4 by spaces or hyphens
+    private val AADHAAR_REGEX: Regex = Regex(
+        "\\b\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}\\b"
+    )
+
+    // Indian PAN card: 5 letters + 4 digits + 1 letter
+    private val PAN_REGEX: Regex = Regex(
+        "\\b[A-Za-z]{5}\\d{4}[A-Za-z]\\b"
+    )
+
+    // Payment card numbers (13-19 digits, plain or grouped by space/hyphen)
+    private val CARD_NUMBER_REGEX: Regex = Regex(
+        "\\b(?:\\d{4}[\\s-]?){3}\\d{1,7}\\b"
+    )
+
+    // CVV / CVC codes
+    private val CVV_REGEX: Regex = Regex(
+        "(\\b(?:cvv|cvc|cid)\\b(?:\\s*(?:is|code|no\\.?|number|:|=|#|-))?\\s*)(\\d{3,4})\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Password / secret values following explicit assignment labels
+    private val PASSWORD_VALUE_REGEX: Regex = Regex(
+        "(\\b(?:password|passwd|pwd|secret\\s*key|api\\s*key|access\\s*token|pin\\s*number)\\b\\s*(?:is|:|=)\\s*)([^\\s,;\\]\\)\"']+)",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Loads saved excluded folders and custom redacted keywords into memory.
+     */
+    fun init(context: Context) {
+        getExcludedFolders(context)
+        getCustomRedactedKeywords(context)
+    }
+
     /**
      * Returns true when [packageName] belongs to a sensitive banking, UPI, or password app.
      */
@@ -55,5 +123,152 @@ object SafetyGuard {
             return false
         }
         return SENSITIVE_REGEX.containsMatchIn(buttonLabel.trim())
+    }
+
+    /**
+     * Returns configured excluded folder names (or [DEFAULT_EXCLUDED_FOLDERS] if unset).
+     */
+    fun getExcludedFolders(context: Context?): List<String> {
+        if (context == null) return cachedExcludedFolders
+        return try {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (!prefs.contains(KEY_EXCLUDED_FOLDERS)) {
+                cachedExcludedFolders = DEFAULT_EXCLUDED_FOLDERS
+                return DEFAULT_EXCLUDED_FOLDERS
+            }
+            val parsed = parseCommaSeparated(prefs.getString(KEY_EXCLUDED_FOLDERS, null))
+            cachedExcludedFolders = parsed
+            parsed
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read excluded folders: ${e.message}")
+            cachedExcludedFolders
+        }
+    }
+
+    /**
+     * Saves user-configured excluded folder names.
+     */
+    fun setExcludedFolders(context: Context, folders: List<String>) {
+        val cleaned = folders.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        cachedExcludedFolders = cleaned
+        try {
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_EXCLUDED_FOLDERS, cleaned.joinToString(", "))
+                .apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to save excluded folders", e)
+        }
+    }
+
+    /**
+     * Returns configured custom redacted keywords.
+     */
+    fun getCustomRedactedKeywords(context: Context?): List<String> {
+        if (context == null) return cachedCustomKeywords
+        return try {
+            val raw = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_REDACTED_KEYWORDS, null)
+            val parsed = parseCommaSeparated(raw)
+            cachedCustomKeywords = parsed
+            parsed
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read custom redacted keywords: ${e.message}")
+            cachedCustomKeywords
+        }
+    }
+
+    /**
+     * Saves custom redacted keywords for privacy scrubbing before cloud LLM calls.
+     */
+    fun setCustomRedactedKeywords(context: Context, keywords: List<String>) {
+        val cleaned = keywords.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        cachedCustomKeywords = cleaned
+        try {
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_REDACTED_KEYWORDS, cleaned.joinToString(", "))
+                .apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to save custom redacted keywords", e)
+        }
+    }
+
+    /**
+     * Returns true if [pathOrName] contains any folder segment listed in [excludedFolders].
+     */
+    fun isExcludedPath(
+        pathOrName: String?,
+        excludedFolders: List<String> = cachedExcludedFolders
+    ): Boolean {
+        if (pathOrName.isNullOrBlank() || excludedFolders.isEmpty()) {
+            return false
+        }
+        val segments = pathOrName
+            .split('/', '\\', ':')
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return false
+
+        for (folder in excludedFolders) {
+            val normalizedFolder = folder.trim().lowercase()
+            if (normalizedFolder.isEmpty()) continue
+            if (segments.any { seg -> seg == normalizedFolder || seg.contains("/$normalizedFolder/") }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Masks OTPs, PINs, Aadhaar, PAN, CVV/card numbers, inline passwords, and custom keywords
+     * with `[REDACTED]` before any text is transmitted to a cloud model.
+     */
+    fun redactSensitiveText(
+        input: String,
+        context: Context? = null,
+        customKeywords: List<String>? = null
+    ): String {
+        if (input.isEmpty()) return input
+
+        var result = input
+        result = OTP_AFTER_LABEL_REGEX.replace(result) { match ->
+            "${match.groupValues[1]}[REDACTED]"
+        }
+        result = OTP_BEFORE_LABEL_REGEX.replace(result) { match ->
+            "[REDACTED]${match.groupValues[2]}"
+        }
+        result = PASSWORD_VALUE_REGEX.replace(result) { match ->
+            "${match.groupValues[1]}[REDACTED]"
+        }
+        result = CVV_REGEX.replace(result) { match ->
+            "${match.groupValues[1]}[REDACTED]"
+        }
+        result = CARD_NUMBER_REGEX.replace(result, "[REDACTED]")
+        result = AADHAAR_REGEX.replace(result, "[REDACTED]")
+        result = PAN_REGEX.replace(result, "[REDACTED]")
+
+        val keywords = customKeywords ?: getCustomRedactedKeywords(context)
+        for (keyword in keywords) {
+            val trimmed = keyword.trim()
+            if (trimmed.length < 2) continue
+            val escaped = Regex.escape(trimmed)
+            val pattern = if (trimmed.all { it.isLetterOrDigit() || it == '_' }) {
+                Regex("\\b$escaped\\b", RegexOption.IGNORE_CASE)
+            } else {
+                Regex(escaped, RegexOption.IGNORE_CASE)
+            }
+            result = pattern.replace(result, "[REDACTED]")
+        }
+        return result
+    }
+
+    fun parseCommaSeparated(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw.split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
     }
 }
