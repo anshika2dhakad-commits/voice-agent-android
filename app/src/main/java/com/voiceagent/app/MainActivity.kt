@@ -55,6 +55,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -71,6 +72,7 @@ import com.voiceagent.app.memory.RoutineManager
 import com.voiceagent.app.memory.SkillCache
 import com.voiceagent.app.notifications.AgentNotificationListener
 import com.voiceagent.app.safety.SafetyGuard
+import com.voiceagent.app.utils.FileLogger
 import com.voiceagent.app.voice.FloatingOverlayService
 import com.voiceagent.app.voice.VoiceManager
 import com.voiceagent.app.voice.WakeModelState
@@ -89,6 +91,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        FileLogger.init(applicationContext)
         SafetyGuard.init(this)
         lifecycleScope.launch(Dispatchers.IO) {
             DocumentVault.init(this@MainActivity)
@@ -176,6 +179,7 @@ private fun VoiceAgentScreen(agentController: AgentController) {
     var hasNotificationPermission by remember { mutableStateOf(hasPostNotificationsPermission(context)) }
     var hasNotificationAccess by remember { mutableStateOf(AgentNotificationListener.isAccessEnabled(context)) }
     var hasContactsPermission by remember { mutableStateOf(hasPermission(context, Manifest.permission.READ_CONTACTS)) }
+    var hasCallPhonePermission by remember { mutableStateOf(hasPermission(context, Manifest.permission.CALL_PHONE)) }
 
     var apiKey by remember { mutableStateOf(prefs.getString(KEY_API_KEY, "").orEmpty()) }
     var showApiKey by remember { mutableStateOf(false) }
@@ -201,6 +205,9 @@ private fun VoiceAgentScreen(agentController: AgentController) {
             prefs.getString(KEY_BRAIN_MODE, BRAIN_MODE_ACCURATE).orEmpty()
                 .ifBlank { BRAIN_MODE_ACCURATE }
         )
+    }
+    var guardrailMode by remember {
+        mutableStateOf(SafetyGuard.getGuardrailMode(context))
     }
     var selectedVoiceName by remember { mutableStateOf(VoiceManager.getSavedVoiceName(context)) }
     var selectedSlotId by remember { mutableStateOf("") }
@@ -288,6 +295,12 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         hasContactsPermission = granted
     }
 
+    val callPhoneLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCallPhonePermission = granted
+    }
+
     fun refreshPermissions() {
         isAccessibilityEnabled = isAccessibilityServiceEnabled(context)
         hasMicPermission = hasPermission(context, Manifest.permission.RECORD_AUDIO)
@@ -295,6 +308,7 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         hasNotificationPermission = hasPostNotificationsPermission(context)
         hasNotificationAccess = AgentNotificationListener.isAccessEnabled(context)
         hasContactsPermission = hasPermission(context, Manifest.permission.READ_CONTACTS)
+        hasCallPhonePermission = hasPermission(context, Manifest.permission.CALL_PHONE)
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -379,6 +393,13 @@ private fun VoiceAgentScreen(agentController: AgentController) {
             granted = hasContactsPermission,
             actionLabel = "Allow",
             onAction = { contactsLauncher.launch(Manifest.permission.READ_CONTACTS) }
+        )
+
+        PermissionRow(
+            title = "Direct Calling (Optional)",
+            granted = hasCallPhonePermission,
+            actionLabel = "Allow",
+            onAction = { callPhoneLauncher.launch(Manifest.permission.CALL_PHONE) }
         )
 
         Button(
@@ -726,6 +747,62 @@ private fun VoiceAgentScreen(agentController: AgentController) {
             )
         }
 
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "Guardrail Mode",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val isBalanced = guardrailMode != SafetyGuard.GUARDRAIL_STRICT
+                if (isBalanced) {
+                    Button(
+                        onClick = { },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(text = "Balanced (Default)")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            guardrailMode = SafetyGuard.GUARDRAIL_STRICT
+                            SafetyGuard.setGuardrailMode(context, SafetyGuard.GUARDRAIL_STRICT)
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(text = "Strict")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = {
+                            guardrailMode = SafetyGuard.GUARDRAIL_BALANCED
+                            SafetyGuard.setGuardrailMode(context, SafetyGuard.GUARDRAIL_BALANCED)
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(text = "Balanced (Default)")
+                    }
+                    Button(
+                        onClick = { },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(text = "Strict")
+                    }
+                }
+            }
+            Text(
+                text = if (guardrailMode == SafetyGuard.GUARDRAIL_STRICT) {
+                    "Strict: confirms every Send, Save, Delete, Pay, and Uninstall tap."
+                } else {
+                    "Balanced: blocks banking/UPI & confirms Pay/Uninstall; skips redundant confirm on direct commands."
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
         OutlinedTextField(
             value = groqApiKey,
             onValueChange = { updated ->
@@ -975,6 +1052,20 @@ private fun VoiceAgentScreen(agentController: AgentController) {
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(text = if (isParsing) "Waiting 3s..." else "Test Parse (3s delay)")
+        }
+
+        OutlinedButton(
+            onClick = {
+                scope.launch {
+                    val resultMsg = withContext(Dispatchers.IO) {
+                        shareDebugLogs(context)
+                    }
+                    parseStatus = resultMsg
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(text = "Share Debug Logs")
         }
 
         if (parseStatus.isNotEmpty()) {
@@ -1437,6 +1528,28 @@ private fun openNotificationListenerSettings(context: Context) {
         context.startActivity(intent)
     } catch (e: Exception) {
         Log.e(TAG, "Failed to open Notification Listener Settings", e)
+    }
+}
+
+private fun shareDebugLogs(context: Context): String {
+    return try {
+        val logFile = FileLogger.getShareableLogFile(context)
+        val authority = "${context.packageName}.fileprovider"
+        val uri = FileProvider.getUriForFile(context, authority, logFile)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "Jarvis Debug Logs")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(shareIntent, "Share Debug Logs").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(chooser)
+        "Opened share sheet for ${logFile.name}."
+    } catch (e: Exception) {
+        FileLogger.e(TAG, "Failed to share debug logs", e)
+        "Could not share debug logs: ${e.message ?: "unknown error"}"
     }
 }
 

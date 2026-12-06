@@ -10,8 +10,12 @@ object SafetyGuard {
 
     private const val TAG = "VoiceAgent"
     private const val PREFS_NAME = "voice_agent_prefs"
+    private const val KEY_GUARDRAIL_MODE = "guardrail_mode"
     private const val KEY_EXCLUDED_FOLDERS = "privacy_excluded_folders"
     private const val KEY_REDACTED_KEYWORDS = "privacy_redacted_keywords"
+
+    const val GUARDRAIL_BALANCED = "balanced"
+    const val GUARDRAIL_STRICT = "strict"
 
     val DEFAULT_EXCLUDED_FOLDERS: List<String> = listOf(
         "Private",
@@ -19,6 +23,9 @@ object SafetyGuard {
         "Passwords",
         "Secret"
     )
+
+    @Volatile
+    private var cachedGuardrailMode: String = GUARDRAIL_BALANCED
 
     @Volatile
     private var cachedExcludedFolders: List<String> = DEFAULT_EXCLUDED_FOLDERS
@@ -57,6 +64,31 @@ object SafetyGuard {
 
     private val SENSITIVE_REGEX: Regex = Regex(
         "\\b(?:${SENSITIVE_KEYWORDS.joinToString("|") { Regex.escape(it) }})\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val ALWAYS_CONFIRM_REGEX: Regex = Regex(
+        "\\b(?:pay|uninstall|transfer|place\\s+order|checkout)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val SOFT_SENSITIVE_VERB_REGEX: Regex = Regex(
+        "\\b(send|delete|save|remove|confirm)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val POLITE_CMD_PREFIX_REGEX: Regex = Regex(
+        "^(?:(?:hey|ok)\\s+jarvis|jarvis|please|can\\s+you|could\\s+you|just)\\b[,:\\s]*",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val IMMEDIATE_TAP_ACTION_REGEX: Regex = Regex(
+        "^(?:click|tap|press|hit)(?:\\s+on)?\\s+(?:the\\s+)?(.+?)(?:\\s+button)?$",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val IMMEDIATE_DIRECT_ACTION_REGEX: Regex = Regex(
+        "^(send|delete|save|remove|confirm)(?:\\s+(?:it|this|that|now|for\\s+everyone|message|note|chat|photo|image|file|button))?$",
         RegexOption.IGNORE_CASE
     )
 
@@ -103,8 +135,108 @@ object SafetyGuard {
      * Loads saved excluded folders and custom redacted keywords into memory.
      */
     fun init(context: Context) {
+        getGuardrailMode(context)
         getExcludedFolders(context)
         getCustomRedactedKeywords(context)
+    }
+
+    /**
+     * Returns configured guardrail mode (`balanced` by default or `strict`).
+     */
+    fun getGuardrailMode(context: Context?): String {
+        if (context == null) return cachedGuardrailMode
+        return try {
+            val saved = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_GUARDRAIL_MODE, GUARDRAIL_BALANCED)
+                .orEmpty()
+                .trim()
+                .lowercase()
+            val normalized = if (saved == GUARDRAIL_STRICT) GUARDRAIL_STRICT else GUARDRAIL_BALANCED
+            cachedGuardrailMode = normalized
+            normalized
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read guardrail mode: ${e.message}")
+            cachedGuardrailMode
+        }
+    }
+
+    /**
+     * Saves user-selected guardrail mode (`balanced` or `strict`).
+     */
+    fun setGuardrailMode(context: Context, mode: String) {
+        val normalized = if (mode.trim().lowercase() == GUARDRAIL_STRICT) {
+            GUARDRAIL_STRICT
+        } else {
+            GUARDRAIL_BALANCED
+        }
+        cachedGuardrailMode = normalized
+        try {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_GUARDRAIL_MODE, normalized)
+                .apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to save guardrail mode", e)
+        }
+    }
+
+    /**
+     * Returns true when confirmation should pause execution for [buttonLabel] under [mode].
+     * In [GUARDRAIL_BALANCED] mode, `Pay`/`Uninstall` still confirm always, while `Send`/`Delete`/`Save`
+     * skip redundant confirmation if [userCommand] immediately named that direct action.
+     */
+    fun shouldConfirmSensitiveAction(
+        buttonLabel: String?,
+        userCommand: String?,
+        context: Context? = null,
+        mode: String = getGuardrailMode(context)
+    ): Boolean {
+        if (!isSensitiveAction(buttonLabel)) {
+            return false
+        }
+        val cleanLabel = buttonLabel.orEmpty().trim()
+        if (mode.trim().lowercase() == GUARDRAIL_STRICT) {
+            return true
+        }
+        if (ALWAYS_CONFIRM_REGEX.containsMatchIn(cleanLabel)) {
+            return true
+        }
+        return !matchesImmediateExplicitAction(cleanLabel, userCommand)
+    }
+
+    private fun matchesImmediateExplicitAction(buttonLabel: String, userCommand: String?): Boolean {
+        if (userCommand.isNullOrBlank()) return false
+        val labelVerbs = SOFT_SENSITIVE_VERB_REGEX.findAll(buttonLabel)
+            .map { it.groupValues[1].lowercase() }
+            .toSet()
+        if (labelVerbs.isEmpty()) return false
+
+        var cmd = userCommand.trim().lowercase().replace(Regex("\\s+"), " ")
+        repeat(2) {
+            cmd = POLITE_CMD_PREFIX_REGEX.replaceFirst(cmd, "").trim()
+        }
+        cmd = cmd.trimEnd('.', '?', '!', ',').trim()
+        if (cmd.isEmpty()) return false
+        if (cmd.contains(" and ") || cmd.contains(" then ") || cmd.startsWith("open ")) {
+            return false
+        }
+
+        val tapMatch = IMMEDIATE_TAP_ACTION_REGEX.matchEntire(cmd)
+        if (tapMatch != null) {
+            val targetPhrase = tapMatch.groupValues[1]
+            val cmdVerbs = SOFT_SENSITIVE_VERB_REGEX.findAll(targetPhrase)
+                .map { it.groupValues[1].lowercase() }
+                .toSet()
+            return cmdVerbs.any { it in labelVerbs }
+        }
+
+        val directMatch = IMMEDIATE_DIRECT_ACTION_REGEX.matchEntire(cmd)
+        if (directMatch != null) {
+            return directMatch.groupValues[1].lowercase() in labelVerbs
+        }
+        return false
     }
 
     /**

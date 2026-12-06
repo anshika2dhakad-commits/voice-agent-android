@@ -8,9 +8,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.provider.AlarmClock
@@ -29,8 +31,14 @@ import com.voiceagent.app.memory.RoutineManager
 import com.voiceagent.app.memory.SkillCache
 import com.voiceagent.app.notifications.AgentNotificationListener
 import com.voiceagent.app.safety.SafetyGuard
+import com.voiceagent.app.utils.FileLogger
 import com.voiceagent.app.voice.NumberOverlayManager
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import org.json.JSONArray
 import org.json.JSONObject
 import java.math.BigDecimal
@@ -38,6 +46,7 @@ import java.math.RoundingMode
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Outcome of attempting to handle a user command locally before calling Gemini.
@@ -63,6 +72,14 @@ sealed class LocalOverlayOrGestureAction {
     object ZoomIn : LocalOverlayOrGestureAction()
     object ZoomOut : LocalOverlayOrGestureAction()
 }
+
+/**
+ * Pure classification result for 0-API voice calling and dial commands.
+ */
+data class ParsedCallCommand(
+    val target: String,
+    val enableSpeaker: Boolean
+)
 
 /**
  * Zero-API-cost local router for single-step system intents, Power Pack shortcuts (Layer 1),
@@ -363,7 +380,7 @@ class LocalCommandRouter {
         }
     }
 
-    private fun handleLayer1(
+    private suspend fun handleLayer1(
         original: String,
         lower: String,
         service: AgentAccessibilityService
@@ -892,7 +909,7 @@ class LocalCommandRouter {
         return launchIntent(context, intent, "Started timer for $amount $unit.", "set timer")
     }
 
-    private fun handleDial(
+    private suspend fun handleDial(
         lower: String,
         context: Context
     ): RouteResult? {
@@ -901,29 +918,31 @@ class LocalCommandRouter {
             return launchIntent(context, intent, "Opened dialer.", "open dialer")
         }
 
-        val match = DIAL_REGEX.matchEntire(lower) ?: return null
-        val rawNumber = match.groupValues[1].trim()
-        val sanitized = rawNumber.filterIndexed { index, ch ->
+        val parsed = parseCallCommand(lower) ?: return null
+        if (!DIAL_NUMBER_ONLY_REGEX.matches(parsed.target)) {
+            return null
+        }
+        val sanitized = parsed.target.filterIndexed { index, ch ->
             ch.isDigit() || (index == 0 && ch == '+')
         }
         if (sanitized.count { it.isDigit() } < 3) {
             return null
         }
 
-        val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$sanitized"))
-        return launchIntent(context, intent, "Opened dialer for $sanitized.", "dial number")
+        return placePhoneCall(
+            context = context,
+            rawNumber = sanitized,
+            displayName = sanitized,
+            enableSpeaker = parsed.enableSpeaker
+        )
     }
 
-    private fun handleCallContact(
+    private suspend fun handleCallContact(
         original: String,
         context: Context
     ): RouteResult? {
-        val match = CALL_NAME_REGEX.matchEntire(original.trim()) ?: return null
-        val nameQuery = match.groupValues[1].trim()
-            .trimEnd('.', '?', '!')
-            .replaceFirst(LEADING_TO_REGEX, "")
-            .trim()
-        if (nameQuery.isEmpty()) {
+        val parsed = parseCallCommand(original) ?: return null
+        if (DIAL_NUMBER_ONLY_REGEX.matches(parsed.target)) {
             return null
         }
 
@@ -932,13 +951,75 @@ class LocalCommandRouter {
             Manifest.permission.READ_CONTACTS
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasContactsPermission) {
-            Log.d(TAG, "READ_CONTACTS missing; falling back to Gemini for '$original'")
+            FileLogger.d(TAG, "READ_CONTACTS missing; falling back to LLM for '$original'")
             return RouteResult.NotHandled
         }
 
-        val contact = lookupUniqueContact(context, nameQuery) ?: return RouteResult.NotHandled
-        val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(contact.number)}"))
-        return launchIntent(context, intent, "Dialing ${contact.displayName}.", "dial contact")
+        val contact = lookupUniqueContact(context, parsed.target) ?: return RouteResult.NotHandled
+        return placePhoneCall(
+            context = context,
+            rawNumber = contact.number,
+            displayName = contact.displayName,
+            enableSpeaker = parsed.enableSpeaker
+        )
+    }
+
+    private suspend fun placePhoneCall(
+        context: Context,
+        rawNumber: String,
+        displayName: String,
+        enableSpeaker: Boolean
+    ): RouteResult {
+        val hasCallPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CALL_PHONE
+        ) == PackageManager.PERMISSION_GRANTED
+        val telUri = Uri.parse("tel:${Uri.encode(rawNumber)}")
+        val action = if (hasCallPermission) Intent.ACTION_CALL else Intent.ACTION_DIAL
+        val intent = Intent(action, telUri)
+        val spokenMessage = when {
+            hasCallPermission && enableSpeaker -> "Calling $displayName on speaker."
+            hasCallPermission -> "Calling $displayName."
+            enableSpeaker -> "Opened dialer for $displayName (enable Speaker after tapping Call)."
+            else -> "Dialing $displayName."
+        }
+        val launched = launchIntent(
+            context = context,
+            intent = intent,
+            successMessage = spokenMessage,
+            actionLabel = if (hasCallPermission) "place call" else "dial contact"
+        )
+        if (launched is RouteResult.Handled && enableSpeaker) {
+            enableSpeakerphoneAfterCallStart(context)
+        }
+        return launched
+    }
+
+    private suspend fun enableSpeakerphoneAfterCallStart(context: Context) {
+        delay(SPEAKER_ACTIVATION_DELAY_MS)
+        try {
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (audioManager == null) {
+                FileLogger.w(TAG, "AudioManager unavailable for speakerphone")
+                return
+            }
+            @Suppress("DEPRECATION")
+            audioManager.mode = AudioManager.MODE_IN_CALL
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val speakerDevice = audioManager.availableCommunicationDevices
+                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                if (speakerDevice != null) {
+                    val ok = audioManager.setCommunicationDevice(speakerDevice)
+                    FileLogger.i(TAG, "Speakerphone communication device set -> $ok")
+                    if (ok) return
+                }
+            }
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = true
+            FileLogger.i(TAG, "Speakerphone enabled via AudioManager.isSpeakerphoneOn = true")
+        } catch (e: Exception) {
+            FileLogger.e(TAG, "Failed to turn on speakerphone", e)
+        }
     }
 
     private data class ContactMatch(
@@ -948,6 +1029,9 @@ class LocalCommandRouter {
     )
 
     private fun lookupUniqueContact(context: Context, nameQuery: String): ContactMatch? {
+        val normalizedQuery = normalizeContactName(nameQuery)
+        if (normalizedQuery.isEmpty()) return null
+
         val exactMatches = mutableListOf<ContactMatch>()
         val partialMatches = mutableListOf<ContactMatch>()
 
@@ -956,15 +1040,13 @@ class LocalCommandRouter {
             ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
             ContactsContract.CommonDataKinds.Phone.NUMBER
         )
-        val selection = "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?"
-        val selectionArgs = arrayOf("%$nameQuery%")
 
         try {
             context.contentResolver.query(
                 ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
                 projection,
-                selection,
-                selectionArgs,
+                null,
+                null,
                 null
             )?.use { cursor ->
                 val idIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
@@ -978,16 +1060,19 @@ class LocalCommandRouter {
                     val number = cursor.getString(numIdx)?.trim().orEmpty()
                     if (displayName.isEmpty() || number.isEmpty()) continue
 
+                    val normalizedDisplay = normalizeContactName(displayName)
+                    if (normalizedDisplay.isEmpty()) continue
+
                     val entry = ContactMatch(contactId, displayName, number)
-                    if (displayName.equals(nameQuery, ignoreCase = true)) {
+                    if (normalizedDisplay == normalizedQuery) {
                         exactMatches.add(entry)
-                    } else if (displayName.contains(nameQuery, ignoreCase = true)) {
+                    } else if (normalizedDisplay.contains(normalizedQuery)) {
                         partialMatches.add(entry)
                     }
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Contact lookup failed for '$nameQuery'", e)
+            FileLogger.e(TAG, "Contact lookup failed for '$nameQuery'", e)
             return null
         }
 
@@ -996,7 +1081,7 @@ class LocalCommandRouter {
             return exactMatches.firstOrNull()
         }
         if (exactContactIds.size > 1) {
-            Log.d(TAG, "Multiple exact contacts matched '$nameQuery'; falling back to Gemini")
+            FileLogger.d(TAG, "Multiple exact contacts matched '$nameQuery'; falling back to LLM")
             return null
         }
 
@@ -1054,6 +1139,11 @@ class LocalCommandRouter {
             } else {
                 RouteResult.NotHandled
             }
+        }
+
+        val continuousDirection = parseContinuousScrollCommand(lower)
+        if (continuousDirection != null) {
+            return executeContinuousScroll(continuousDirection, service)
         }
 
         val scrollTuple = parseScrollCommand(lower)
@@ -1130,6 +1220,55 @@ class LocalCommandRouter {
         return if (anySucceeded) {
             service.invalidateUiCache()
             RouteResult.Handled(successMessage)
+        } else {
+            RouteResult.NotHandled
+        }
+    }
+
+    private suspend fun executeContinuousScroll(
+        direction: String,
+        service: AgentAccessibilityService
+    ): RouteResult {
+        continuousScrollStopRequested.set(false)
+        _isContinuousScrolling.value = true
+        var scrolledCount = 0
+        var stoppedByUser = false
+        try {
+            FileLogger.i(TAG, "Starting continuous scroll $direction (max=$CONTINUOUS_SCROLL_MAX_STEPS)")
+            for (i in 1..CONTINUOUS_SCROLL_MAX_STEPS) {
+                if (!currentCoroutineContext().isActive ||
+                    continuousScrollStopRequested.get() ||
+                    service.isBlockedScreen()
+                ) {
+                    stoppedByUser = true
+                    break
+                }
+                val scrolled = service.executeAction { scroll(direction) }
+                if (!scrolled) {
+                    break
+                }
+                scrolledCount++
+                if (i < CONTINUOUS_SCROLL_MAX_STEPS) {
+                    delay(CONTINUOUS_SCROLL_DELAY_MS)
+                    if (!currentCoroutineContext().isActive || continuousScrollStopRequested.get()) {
+                        stoppedByUser = true
+                        break
+                    }
+                }
+            }
+        } finally {
+            _isContinuousScrolling.value = false
+            continuousScrollStopRequested.set(false)
+            service.invalidateUiCache()
+        }
+
+        val msg = when {
+            stoppedByUser -> "Stopped scrolling."
+            scrolledCount > 0 -> "Finished scrolling $direction ($scrolledCount times)."
+            else -> "Could not scroll $direction."
+        }
+        return if (scrolledCount > 0 || stoppedByUser) {
+            RouteResult.Handled(msg)
         } else {
             RouteResult.NotHandled
         }
@@ -1257,6 +1396,25 @@ class LocalCommandRouter {
         private const val APP_LAUNCH_SETTLE_MS = 1200L
         private const val ROUTINE_STEP_DELAY_MS = 250L
         private const val MULTI_SCROLL_DELAY_MS = 400L
+        private const val CONTINUOUS_SCROLL_DELAY_MS = 900L
+        private const val CONTINUOUS_SCROLL_MAX_STEPS = 15
+        private const val SPEAKER_ACTIVATION_DELAY_MS = 1500L
+
+        private val continuousScrollStopRequested = AtomicBoolean(false)
+        private val _isContinuousScrolling = MutableStateFlow(false)
+        val isContinuousScrollingFlow: StateFlow<Boolean> = _isContinuousScrolling.asStateFlow()
+
+        /**
+         * Returns true while a 0-API continuous scroll loop is active.
+         */
+        fun isContinuousScrolling(): Boolean = _isContinuousScrolling.value
+
+        /**
+         * Signals any active continuous scroll loop to stop immediately.
+         */
+        fun requestStopContinuousScroll() {
+            continuousScrollStopRequested.set(true)
+        }
 
         /**
          * Normalizes a voice command by trimming, removing trailing punctuation, and stripping wake prefixes.
@@ -1380,6 +1538,54 @@ class LocalCommandRouter {
             val direction = match.groupValues[1].lowercase()
             val count = parseScrollCount(match.groupValues[2]) ?: return null
             return direction to count
+        }
+
+        /**
+         * Parses `"scroll (up|down) continuously"` and `"keep scrolling (up|down)"`.
+         */
+        fun parseContinuousScrollCommand(rawCommand: String): String? {
+            val lower = normalizeCommandText(rawCommand)
+                .lowercase()
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (lower.isEmpty()) return null
+            val match = CONTINUOUS_SCROLL_REGEX.matchEntire(lower) ?: return null
+            val dir = match.groupValues[1].ifEmpty { match.groupValues[2] }.lowercase()
+            return dir.takeIf { it == "up" || it == "down" }
+        }
+
+        /**
+         * Parses calling commands and detects `"on speaker"` / `"with speaker"` suffix.
+         */
+        fun parseCallCommand(rawCommand: String): ParsedCallCommand? {
+            val cleaned = normalizeCommandText(rawCommand)
+                .trimEnd('.', '?', '!', ',')
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (cleaned.isEmpty()) return null
+
+            val match = CALL_NAME_REGEX.matchEntire(cleaned) ?: return null
+            var target = match.groupValues[1]
+                .trim()
+                .trimEnd('.', '?', '!', ',')
+                .trim()
+            val hasSpeaker = SPEAKER_SUFFIX_REGEX.containsMatchIn(target)
+            if (hasSpeaker) {
+                target = SPEAKER_SUFFIX_REGEX.replace(target, "").trim()
+            }
+            target = target.replaceFirst(LEADING_TO_REGEX, "").trim()
+            if (target.isEmpty()) return null
+            return ParsedCallCommand(target = target, enableSpeaker = hasSpeaker)
+        }
+
+        /**
+         * Normalizes contact display names and queries by stripping emojis and non-alphanumeric chars.
+         */
+        fun normalizeContactName(raw: String): String {
+            return NON_ALPHANUMERIC_CONTACT_REGEX.replace(raw, " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .lowercase(Locale.ROOT)
         }
 
         /**
@@ -1510,19 +1716,28 @@ class LocalCommandRouter {
             if (lower in ZOOM_IN_PHRASES) return LocalOverlayOrGestureAction.ZoomIn
             if (lower in ZOOM_OUT_PHRASES) return LocalOverlayOrGestureAction.ZoomOut
 
-            LONG_PRESS_NUMBER_REGEX.matchEntire(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                ?.takeIf { it > 0 }
+            LONG_PRESS_NUMBER_REGEX.matchEntire(lower)?.groupValues?.getOrNull(1)
+                ?.let { parseOverlayNumberToken(it) }
                 ?.let { return LocalOverlayOrGestureAction.LongPressNumber(it) }
 
-            DOUBLE_TAP_NUMBER_REGEX.matchEntire(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                ?.takeIf { it > 0 }
+            DOUBLE_TAP_NUMBER_REGEX.matchEntire(lower)?.groupValues?.getOrNull(1)
+                ?.let { parseOverlayNumberToken(it) }
                 ?.let { return LocalOverlayOrGestureAction.DoubleTapNumber(it) }
 
-            TAP_NUMBER_REGEX.matchEntire(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                ?.takeIf { it > 0 }
+            TAP_NUMBER_REGEX.matchEntire(lower)?.groupValues?.getOrNull(1)
+                ?.let { parseOverlayNumberToken(it) }
                 ?.let { return LocalOverlayOrGestureAction.TapNumber(it) }
 
             return null
+        }
+
+        private fun parseOverlayNumberToken(token: String): Int? {
+            return when (token.trim().lowercase(Locale.ROOT)) {
+                "to", "too" -> 2
+                "for" -> 4
+                "won" -> 1
+                else -> token.trim().toIntOrNull()?.takeIf { it > 0 }
+            }
         }
 
         private val VAULT_QUERY_REGEX = Regex(
@@ -1593,9 +1808,12 @@ class LocalCommandRouter {
         private val TIMER_REGEX = Regex(
             "^(?:set\\s+(?:a\\s+)?timer(?:\\s+for)?|timer(?:\\s+for)?)\\s+(\\d+)\\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)$"
         )
-        private val DIAL_REGEX = Regex(
-            "^(?:call|dial|make\\s+(?:a\\s+)?call\\s+to|call\\s+to|phone|ring)\\s+([+\\d][\\d\\s\\-()]{2,})$"
+        private val SPEAKER_SUFFIX_REGEX = Regex(
+            "\\s+(?:on|with)\\s+speaker$",
+            RegexOption.IGNORE_CASE
         )
+        private val NON_ALPHANUMERIC_CONTACT_REGEX = Regex("[^\\p{L}\\p{Nd}\\s]")
+        private val DIAL_NUMBER_ONLY_REGEX = Regex("^[+\\d][\\d\\s\\-()]{2,}$")
         private val CALL_NAME_REGEX = Regex(
             "^(?:call|dial|make\\s+(?:a\\s+)?call\\s+to|call\\s+to|phone|ring)\\s+(.+)$",
             RegexOption.IGNORE_CASE
@@ -1651,13 +1869,17 @@ class LocalCommandRouter {
         private val ZOOM_OUT_PHRASES = setOf("zoom out", "pinch in")
 
         private val TAP_NUMBER_REGEX = Regex(
-            "^(?:click|tap|open|select|number)\\s+(?:number\\s+)?(\\d+)$"
+            "^(?:click|tap|open|select|number)\\s+(?:on\\s+)?(?:number\\s+)?(\\d+|to|too|for|won)$"
         )
         private val LONG_PRESS_NUMBER_REGEX = Regex(
-            "^(?:long\\s+press|long-press|hold|press\\s+and\\s+hold)\\s+(?:number\\s+)?(\\d+)$"
+            "^(?:long\\s+press|long-press|hold|press\\s+and\\s+hold)\\s+(?:on\\s+)?(?:number\\s+)?(\\d+|to|too|for|won)$"
         )
         private val DOUBLE_TAP_NUMBER_REGEX = Regex(
-            "^(?:double\\s+tap|double\\s+click|double-tap|double-click)\\s+(?:number\\s+)?(\\d+)$"
+            "^(?:double\\s+tap|double\\s+click|double-tap|double-click)\\s+(?:on\\s+)?(?:number\\s+)?(\\d+|to|too|for|won)$"
+        )
+        private val CONTINUOUS_SCROLL_REGEX = Regex(
+            "^(?:scroll\\s+(up|down)\\s+continuously|keep\\s+scrolling\\s+(up|down))$",
+            RegexOption.IGNORE_CASE
         )
     }
 }

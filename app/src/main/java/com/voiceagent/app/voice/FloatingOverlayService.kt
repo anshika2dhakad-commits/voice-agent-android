@@ -34,6 +34,8 @@ import com.voiceagent.app.MainActivity
 import com.voiceagent.app.accessibility.AgentAccessibilityService
 import com.voiceagent.app.brain.AgentController
 import com.voiceagent.app.brain.AgentEvent
+import com.voiceagent.app.brain.LocalCommandRouter
+import com.voiceagent.app.utils.FileLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -75,6 +77,7 @@ class FloatingOverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        FileLogger.init(applicationContext)
         isServiceActive = true
         _isRunning.value = true
 
@@ -362,6 +365,15 @@ class FloatingOverlayService : Service() {
         }
 
         serviceScope.launch {
+            LocalCommandRouter.isContinuousScrollingFlow.collect { isScrolling ->
+                if (!isServiceActive) return@collect
+                if (isScrolling && isWakeWordEnabled()) {
+                    wakeWordManager?.resume()
+                }
+            }
+        }
+
+        serviceScope.launch {
             agentController.events.collect { event ->
                 if (!isServiceActive) return@collect
                 when (event) {
@@ -481,7 +493,8 @@ class FloatingOverlayService : Service() {
     }
 
     private fun emergencyStop() {
-        Log.i(TAG, "Emergency stop triggered from floating overlay")
+        FileLogger.i(TAG, "Emergency stop triggered from floating overlay")
+        LocalCommandRouter.requestStopContinuousScroll()
         agentController.stop()
         voiceManager?.stopListening()
         voiceManager?.stopSpeaking()
@@ -498,15 +511,22 @@ class FloatingOverlayService : Service() {
 
         val phrase = loadCustomWakeWord()
         wakeWordManager?.start(phrase) {
-            if (!isServiceActive || visualState != OverlayVisualState.IDLE) {
+            val continuousScrolling = LocalCommandRouter.isContinuousScrolling()
+            if (!isServiceActive || (visualState != OverlayVisualState.IDLE && !continuousScrolling)) {
                 return@start
+            }
+            if (continuousScrolling) {
+                LocalCommandRouter.requestStopContinuousScroll()
+                agentController.stop()
             }
             if (agentController.uiState.value.awaitingUserReply) {
                 agentController.cancelPendingQuestion("Reset by wake word")
             }
             listenForNewCommand()
         }
-        if (visualState != OverlayVisualState.IDLE || agentController.uiState.value.isRunning) {
+        if ((visualState != OverlayVisualState.IDLE || agentController.uiState.value.isRunning) &&
+            !LocalCommandRouter.isContinuousScrolling()
+        ) {
             wakeWordManager?.pause()
         }
     }

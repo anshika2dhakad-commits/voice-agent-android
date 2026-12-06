@@ -237,4 +237,51 @@ class LocalCommandRouterTest {
         )
         assertEquals(listOf("good1"), cleaned.map { it.id })
     }
+
+    @Test
+    fun speakerCalling_overlayHomophones_andContinuousScroll_parseLocally() {
+        val speakerCall = LocalCommandRouter.parseCallCommand("call Anshika on speaker")
+        assertNotNull(speakerCall)
+        assertEquals("Anshika", speakerCall?.target)
+        assertTrue(speakerCall?.enableSpeaker == true)
+
+        val directCall = LocalCommandRouter.parseCallCommand("make a call to Rahul")
+        assertNotNull(directCall)
+        assertEquals("Rahul", directCall?.target)
+        assertFalse(directCall?.enableSpeaker == true)
+
+        val emojiQuery = LocalCommandRouter.normalizeContactName("Anshika")
+        val emojiContact = LocalCommandRouter.normalizeContactName("Anshika 🐼")
+        assertEquals(emojiQuery, emojiContact)
+
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(2),
+            LocalCommandRouter.parseOverlayOrGestureCommand("click on 2")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(2),
+            LocalCommandRouter.parseOverlayOrGestureCommand("click to")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(2),
+            LocalCommandRouter.parseOverlayOrGestureCommand("tap too")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(4),
+            LocalCommandRouter.parseOverlayOrGestureCommand("click for")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(1),
+            LocalCommandRouter.parseOverlayOrGestureCommand("tap won")
+        )
+        assertNull(LocalCommandRouter.parseOverlayOrGestureCommand("click to continue"))
+
+        assertEquals("down", LocalCommandRouter.parseContinuousScrollCommand("scroll down continuously"))
+        assertEquals("up", LocalCommandRouter.parseContinuousScrollCommand("keep scrolling up"))
+        assertNull(LocalCommandRouter.parseContinuousScrollCommand("scroll down"))
+
+        for (reply in listOf("yas", "ya", "sure", "haa")) {
+            assertTrue("Expected affirmative reply for '$reply'", AgentController.isAffirmativeReplyNormalized(reply))
+        }
+    }
 }

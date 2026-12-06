@@ -11,6 +11,7 @@ import com.voiceagent.app.memory.SkillCache
 import com.voiceagent.app.memory.SkillMatch
 import com.voiceagent.app.memory.SkillStep
 import com.voiceagent.app.safety.SafetyGuard
+import com.voiceagent.app.utils.FileLogger
 import com.voiceagent.app.voice.NumberOverlayManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -345,6 +346,7 @@ class AgentController(
      * emitting an error event.
      */
     fun cancelPendingQuestion(statusText: String = "Idle") {
+        LocalCommandRouter.requestStopContinuousScroll()
         val hadPending = _uiState.value.awaitingUserReply ||
             pendingSensitiveAction != null ||
             pendingSkillConfirm != null ||
@@ -370,6 +372,7 @@ class AgentController(
      * Immediately cancels the running agent loop and resets task state.
      */
     fun stop() {
+        LocalCommandRouter.requestStopContinuousScroll()
         val wasRunning = activeJob?.isActive == true
         activeJob?.cancel()
         activeJob = null
@@ -1443,7 +1446,8 @@ class AgentController(
             lastConfirmedSensitiveScreenHash == currentScreenHash
         val isSafetyBypassed = bypassSafetyGuard || confirmedNodeId == id || sameScreenConfirmed
 
-        if ((SafetyGuard.isSensitiveAction(nodeLabel) || SafetyGuard.isSensitiveAction(label)) &&
+        if ((SafetyGuard.shouldConfirmSensitiveAction(nodeLabel, currentGoal, service) ||
+                SafetyGuard.shouldConfirmSensitiveAction(label, currentGoal, service)) &&
             !isSafetyBypassed
         ) {
             val question = "Should I $displayVerb $effectiveLabel?"
@@ -1656,6 +1660,7 @@ class AgentController(
     }
 
     private fun appendLog(entry: String) {
+        FileLogger.i(TAG, entry)
         _uiState.update { it.copy(logs = it.logs + entry) }
     }
 
@@ -1778,9 +1783,12 @@ class AgentController(
 
         private val AFFIRMATIVE_PHRASES = setOf(
             "yes",
+            "yas",
+            "ya",
             "yeah",
             "yep",
             "yup",
+            "haa",
             "ok",
             "okay",
             "confirm",
@@ -1796,12 +1804,16 @@ class AgentController(
         private val AFFIRMATIVE_PREFIXES = listOf(
             "yes,",
             "yes ",
+            "yas ",
+            "ya ",
             "yeah ",
             "yep ",
+            "haa ",
             "ok,",
             "ok ",
             "okay,",
             "okay ",
+            "sure ",
             "confirm ",
             "send ",
             "do it",
