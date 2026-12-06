@@ -148,6 +148,7 @@ private fun VoiceAgentScreen(agentController: AgentController) {
     val isOverlayRunning by FloatingOverlayService.isRunning.collectAsStateWithLifecycle()
     val wakeModelState by WakeWordManager.modelState.collectAsStateWithLifecycle()
     val availableVoices by voiceManager.availableVoices.collectAsStateWithLifecycle()
+    val ttsStatusSummary by voiceManager.ttsStatusSummary.collectAsStateWithLifecycle()
     val isModelReadyOnDisk = remember(wakeModelState) { WakeWordManager.isModelReady(context) }
 
     val learnedSkills by SkillCache.skillsFlow.collectAsStateWithLifecycle()
@@ -377,7 +378,7 @@ private fun VoiceAgentScreen(agentController: AgentController) {
                                             FloatingOverlayService.refreshVoice(context)
                                         } else {
                                             voiceStatusMessage =
-                                                "${option.label} requires Google TTS voice data. Tap 'Download Voices'."
+                                                "${option.label} requires Google TTS voice data. Tap 'Download Indian / Hindi Voices' below."
                                         }
                                     }
                                 )
@@ -394,13 +395,19 @@ private fun VoiceAgentScreen(agentController: AgentController) {
                             FloatingOverlayService.refreshVoice(context)
                         } else {
                             voiceStatusMessage =
-                                "This voice pack isn't downloaded yet. Tap 'Download Voices' below."
+                                "This voice pack isn't downloaded yet. Tap 'Download Indian / Hindi Voices' below."
                         }
                     }
                 ) {
                     Text(text = "Preview")
                 }
             }
+
+            Text(
+                text = ttsStatusSummary,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
 
             if (voiceStatusMessage.isNotEmpty()) {
                 Text(

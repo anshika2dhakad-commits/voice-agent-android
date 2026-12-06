@@ -7,6 +7,7 @@ import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -50,10 +51,15 @@ class VoiceManager(context: Context) {
     private val _availableVoices = MutableStateFlow<List<VoiceOption>>(emptyList())
     val availableVoices: StateFlow<List<VoiceOption>> = _availableVoices.asStateFlow()
 
+    private val _ttsStatusSummary = MutableStateFlow("Checking installed TTS voices...")
+    val ttsStatusSummary: StateFlow<String> = _ttsStatusSummary.asStateFlow()
+
     private var speechRecognizer: SpeechRecognizer? = null
     private var textToSpeech: TextToSpeech? = null
     private var isTtsReady = false
     private var isDestroyed = false
+    private var activeVoiceName: String = ""
+    private var activeEngineLabel: String = "Google TTS"
 
     private var activeOnResult: ((String) -> Unit)? = null
     private var activeOnError: ((String) -> Unit)? = null
@@ -93,6 +99,7 @@ class VoiceManager(context: Context) {
                 }
             }
 
+            activeEngineLabel = if (preferGoogleEngine) "Google TTS" else "System TTS"
             textToSpeech = if (preferGoogleEngine) {
                 TextToSpeech(appContext, listener, GOOGLE_TTS_ENGINE)
             } else {
@@ -113,6 +120,14 @@ class VoiceManager(context: Context) {
             val result = tts.setLanguage(indianLocale)
             if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
                 tts.language = Locale.US
+            }
+            if (activeEngineLabel == "System TTS") {
+                val defaultEngine = tts.defaultEngine.orEmpty()
+                if (defaultEngine.contains("google", ignoreCase = true)) {
+                    activeEngineLabel = "Google TTS"
+                } else if (defaultEngine.isNotBlank()) {
+                    activeEngineLabel = defaultEngine.substringAfterLast('.')
+                }
             }
 
             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -219,8 +234,16 @@ class VoiceManager(context: Context) {
         return try {
             val rawVoices = tts.voices?.toList().orEmpty()
             val online = isDeviceOnline(appContext)
-            val enInVoices = rawVoices.filter { isLocale(it.locale, "en", "IN") }
-            val hiInVoices = rawVoices.filter { isLocale(it.locale, "hi", "IN") }
+            val enInVoices = rawVoices.filter { isIndianEnglishLocale(it.locale) }
+            val hiInVoices = rawVoices
+                .filter { isHindiLocale(it.locale) }
+                .sortedByDescending { it.locale?.country.equals("IN", ignoreCase = true) }
+
+            Log.i(
+                TAG,
+                "TTS[$activeEngineLabel] online=$online enIN=${enInVoices.size} hi=${hiInVoices.size} " +
+                    "voices=${(enInVoices + hiInVoices).joinToString { "${it.name}(net=${it.isNetworkConnectionRequired},missing=${it.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) == true})" }}"
+            )
 
             val enInUsed = mutableSetOf<String>()
             val enInFemale = pickSlotVoice(
@@ -265,10 +288,17 @@ class VoiceManager(context: Context) {
                 buildOption("hi_in_male", "Hindi (Male)", "hi-IN", hiInMale)
             )
 
+            val readyCount = options.count { it.isInstalled }
+            _ttsStatusSummary.value = if (readyCount == options.size) {
+                "$activeEngineLabel: 4/4 voices ready"
+            } else {
+                "$activeEngineLabel: $readyCount/4 ready • Install 'English (India)' & 'Hindi (India)' in Google TTS"
+            }
             _availableVoices.value = options
             options
         } catch (e: Exception) {
             Log.e(TAG, "Failed to query TTS voices", e)
+            _ttsStatusSummary.value = "$activeEngineLabel: Unable to inspect TTS voices"
             emptyList()
         }
     }
@@ -287,9 +317,9 @@ class VoiceManager(context: Context) {
             !notInstalled && (online || !voice.isNetworkConnectionRequired) && voice.name !in usedNames
         }.sortedWith(compareBy<Voice>({ it.isNetworkConnectionRequired }, { it.name }))
 
-        // First look for explicit token order (e.g. ena/enc/ahp/cxx vs end/ene)
+        // First look for explicit token order (e.g. ena/enc/ahp/cxx vs end/ene, hia/hic/hid vs hie)
         for (token in preferredTokens) {
-            val match = usable.firstOrNull { it.name.contains(token, ignoreCase = true) }
+            val match = usable.firstOrNull { hasVoiceToken(it.name, token) }
             if (match != null) {
                 usedNames.add(match.name)
                 return match
@@ -298,7 +328,7 @@ class VoiceManager(context: Context) {
 
         if (allowFallback) {
             val nonExcluded = usable.firstOrNull { voice ->
-                excludedTokens.none { token -> voice.name.contains(token, ignoreCase = true) }
+                excludedTokens.none { token -> hasVoiceToken(voice.name, token) }
             }
             if (nonExcluded != null) {
                 usedNames.add(nonExcluded.name)
@@ -307,6 +337,11 @@ class VoiceManager(context: Context) {
         }
 
         return null
+    }
+
+    private fun hasVoiceToken(voiceName: String, token: String): Boolean {
+        val pattern = Regex("(^|[^a-z0-9])${Regex.escape(token)}($|[^a-z0-9])", RegexOption.IGNORE_CASE)
+        return pattern.containsMatchIn(voiceName)
     }
 
     private fun buildOption(
@@ -332,10 +367,16 @@ class VoiceManager(context: Context) {
         )
     }
 
-    private fun isLocale(locale: Locale?, language: String, country: String): Boolean {
+    private fun isIndianEnglishLocale(locale: Locale?): Boolean {
         if (locale == null) return false
-        return locale.language.equals(language, ignoreCase = true) &&
-            locale.country.equals(country, ignoreCase = true)
+        return locale.language.equals("en", ignoreCase = true) &&
+            locale.country.equals("IN", ignoreCase = true)
+    }
+
+    private fun isHindiLocale(locale: Locale?): Boolean {
+        if (locale == null) return false
+        if (!locale.language.equals("hi", ignoreCase = true)) return false
+        return locale.country.equals("IN", ignoreCase = true) || locale.country.isEmpty()
     }
 
     private fun applySavedVoiceInternal() {
@@ -358,9 +399,21 @@ class VoiceManager(context: Context) {
             if (notInstalled) {
                 return false
             }
-            tts.voice = match
-            tts.language = match.locale
-            Log.d(TAG, "Applied TTS voice: ${match.name} (${match.locale.toLanguageTag()})")
+            // IMPORTANT: setLanguage() resets tts.voice to the locale's default voice on Android,
+            // so always set language FIRST (if needed) and setVoice() AFTER.
+            if (tts.voice?.locale != match.locale) {
+                tts.language = match.locale
+            }
+            val result = tts.setVoice(match)
+            if (result != TextToSpeech.SUCCESS) {
+                Log.w(TAG, "setVoice('${match.name}') failed with status=$result")
+                return false
+            }
+            activeVoiceName = match.name
+            Log.d(
+                TAG,
+                "Applied TTS voice: ${match.name} (${match.locale.toLanguageTag()}, net=${match.isNetworkConnectionRequired})"
+            )
             true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to apply TTS voice '$voiceName'", e)
@@ -374,8 +427,7 @@ class VoiceManager(context: Context) {
                 ?: return false
             val network = cm.activeNetwork ?: return false
             val caps = cm.getNetworkCapabilities(network) ?: return false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         } catch (e: Exception) {
             Log.w(TAG, "Connectivity check skipped: ${e.message}")
             true
@@ -435,6 +487,9 @@ class VoiceManager(context: Context) {
         }
 
         try {
+            if (activeVoiceName.isNotEmpty() && tts.voice?.name != activeVoiceName) {
+                applyVoiceInternal(activeVoiceName)
+            }
             val utteranceId = UUID.randomUUID().toString()
             utteranceCallbacks.clear()
             if (onDone != null) {
@@ -627,10 +682,10 @@ class VoiceManager(context: Context) {
         private const val PREFS_NAME = "voice_agent_prefs"
         private const val KEY_SELECTED_VOICE = "selected_voice_name"
 
-        private val EN_IN_FEMALE_TOKENS = listOf("-ena-", "-enc-", "-ahp-", "-cxx-", "#female")
-        private val EN_IN_MALE_TOKENS = listOf("-end-", "-ene-", "#male")
-        private val HI_IN_FEMALE_TOKENS = listOf("-hia-", "-hic-", "-cfn-", "#female")
-        private val HI_IN_MALE_TOKENS = listOf("-hid-", "-hie-", "#male")
+        private val EN_IN_FEMALE_TOKENS = listOf("ena", "enc", "ahp", "cxx", "female")
+        private val EN_IN_MALE_TOKENS = listOf("end", "ene", "male")
+        private val HI_IN_FEMALE_TOKENS = listOf("hia", "hic", "hid", "cfn", "female")
+        private val HI_IN_MALE_TOKENS = listOf("hie", "male")
 
         fun getSavedVoiceName(context: Context): String {
             return try {
@@ -649,23 +704,30 @@ class VoiceManager(context: Context) {
          * Opens the Google TTS (or system TTS) voice pack downloader so users can install male/female voices.
          */
         fun openVoiceDataInstaller(context: Context) {
-            try {
-                val googleIntent = Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).apply {
+            val candidateIntents = listOf(
+                Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).apply {
                     setPackage(GOOGLE_TTS_ENGINE)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+                Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+                Intent("com.android.settings.TTS_SETTINGS").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                context.startActivity(googleIntent)
-            } catch (e: Exception) {
-                Log.w(TAG, "Google TTS installer intent fallback: ${e.message}")
+            )
+            for (intent in candidateIntents) {
                 try {
-                    val genericIntent = Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    context.startActivity(genericIntent)
-                } catch (fallbackEx: Exception) {
-                    Log.e(TAG, "Failed to open TTS voice installer", fallbackEx)
+                    context.startActivity(intent)
+                    return
+                } catch (e: Exception) {
+                    Log.w(TAG, "TTS installer/settings candidate failed (${intent.action}): ${e.message}")
                 }
             }
+            Log.e(TAG, "No TTS installer or settings screen could be opened")
         }
     }
 }
