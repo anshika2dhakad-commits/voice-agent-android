@@ -278,6 +278,32 @@ class AgentController(
     }
 
     /**
+     * Clears any paused [AgentAction.AskUser] confirmation state back to idle without
+     * emitting an error event.
+     */
+    fun cancelPendingQuestion(statusText: String = "Idle") {
+        val hadPending = _uiState.value.awaitingUserReply ||
+            pendingConfirmClick != null ||
+            pendingSkillConfirm != null ||
+            lastAskedQuestion.isNotEmpty()
+        activeJob?.cancel()
+        activeJob = null
+        resetTaskState()
+        if (hadPending || _uiState.value.isRunning) {
+            appendLog("Pending question cleared ($statusText).")
+            _uiState.update {
+                it.copy(
+                    isRunning = false,
+                    awaitingUserReply = false,
+                    pendingQuestion = "",
+                    statusText = statusText,
+                    shortStatus = "Idle"
+                )
+            }
+        }
+    }
+
+    /**
      * Immediately cancels the running agent loop and resets task state.
      */
     fun stop() {
@@ -1070,6 +1096,18 @@ class AgentController(
                 if (success) {
                     recordedSkillSteps.add(SkillStep(SkillCache.ACTION_SCROLL, action.direction, ""))
                 }
+                ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
+            }
+            is AgentAction.SwipeLeft -> {
+                val success = service.executeAction { swipeHorizontal("left") }
+                if (success) service.invalidateUiCache() else failedStepsInTask++
+                recordStep(step, modelUsed, "swipe_left — ${action.reason}", action.reason, success)
+                ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
+            }
+            is AgentAction.SwipeRight -> {
+                val success = service.executeAction { swipeHorizontal("right") }
+                if (success) service.invalidateUiCache() else failedStepsInTask++
+                recordStep(step, modelUsed, "swipe_right — ${action.reason}", action.reason, success)
                 ActionExecutionOutcome(StepOutcome.SETTLE_ACTION, succeeded = success)
             }
             is AgentAction.GoBack -> {

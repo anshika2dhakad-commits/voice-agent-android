@@ -115,7 +115,7 @@ class LocalCommandRouter {
         return handleMultiStepPreExecution(resolved, service)
     }
 
-    private fun routeSingleStep(
+    private suspend fun routeSingleStep(
         command: String,
         service: AgentAccessibilityService
     ): RouteResult {
@@ -854,7 +854,7 @@ class LocalCommandRouter {
         }
     }
 
-    private fun handleLayer2(
+    private suspend fun handleLayer2(
         original: String,
         lower: String,
         service: AgentAccessibilityService
@@ -867,10 +867,52 @@ class LocalCommandRouter {
             }
         }
 
+        if (lower in SWIPE_LEFT_PHRASES) {
+            return if (service.executeAction { swipeHorizontal("left") }) {
+                service.invalidateUiCache()
+                RouteResult.Handled("Swiped left.")
+            } else {
+                RouteResult.NotHandled
+            }
+        }
+
+        if (lower in SWIPE_RIGHT_PHRASES) {
+            return if (service.executeAction { swipeHorizontal("right") }) {
+                service.invalidateUiCache()
+                RouteResult.Handled("Swiped right.")
+            } else {
+                RouteResult.NotHandled
+            }
+        }
+
+        val multiScrollMatch = MULTI_SCROLL_REGEX.matchEntire(lower)
+        if (multiScrollMatch != null) {
+            val direction = multiScrollMatch.groupValues[1].lowercase()
+            val count = parseScrollCount(multiScrollMatch.groupValues[2])
+            if (count != null) {
+                var anySucceeded = false
+                for (i in 1..count) {
+                    if (service.executeAction { scroll(direction) }) {
+                        anySucceeded = true
+                    }
+                    if (i < count) {
+                        delay(MULTI_SCROLL_DELAY_MS)
+                    }
+                }
+                return if (anySucceeded) {
+                    service.invalidateUiCache()
+                    RouteResult.Handled("Scrolled $direction $count times.")
+                } else {
+                    RouteResult.NotHandled
+                }
+            }
+        }
+
         if (lower == "scroll down" || lower == "scroll up") {
             val direction = if (lower.endsWith("up")) "up" else "down"
             val ok = service.executeAction { scroll(direction) }
             return if (ok) {
+                service.invalidateUiCache()
                 RouteResult.Handled("Scrolled $direction.")
             } else {
                 RouteResult.NotHandled
@@ -1038,6 +1080,37 @@ class LocalCommandRouter {
         private const val DEFAULT_WAKE_WORD = "hey nova"
         private const val APP_LAUNCH_SETTLE_MS = 1200L
         private const val ROUTINE_STEP_DELAY_MS = 250L
+        private const val MULTI_SCROLL_DELAY_MS = 400L
+
+        private fun parseScrollCount(rawToken: String): Int? {
+            return when (rawToken.trim().lowercase()) {
+                "two" -> 2
+                "three" -> 3
+                "four" -> 4
+                "five" -> 5
+                "six" -> 6
+                "seven" -> 7
+                "eight" -> 8
+                "nine" -> 9
+                "ten" -> 10
+                else -> rawToken.toIntOrNull()?.takeIf { it in 2..10 }
+            }
+        }
+
+        private val SWIPE_LEFT_PHRASES = setOf(
+            "swipe left",
+            "next photo",
+            "next picture"
+        )
+        private val SWIPE_RIGHT_PHRASES = setOf(
+            "swipe right",
+            "previous photo",
+            "previous picture"
+        )
+        private val MULTI_SCROLL_REGEX = Regex(
+            "^scroll\\s+(up|down)\\s+(10|[2-9]|two|three|four|five|six|seven|eight|nine|ten)\\s+times?$",
+            RegexOption.IGNORE_CASE
+        )
 
         private val READ_NOTIFICATION_PHRASES = setOf(
             "read my notifications",

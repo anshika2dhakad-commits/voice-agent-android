@@ -461,6 +461,44 @@ class ActionExecutor(
     }
 
     /**
+     * Swipes horizontally across the vertical midpoint of the screen (`"left"` or `"right"`).
+     */
+    fun swipeHorizontal(direction: String): Boolean {
+        return try {
+            val metrics = service.resources.displayMetrics
+            val width = metrics.widthPixels.toFloat()
+            val height = metrics.heightPixels.toFloat()
+            if (width <= 0f || height <= 0f) {
+                Log.w(TAG, "swipeHorizontal: invalid screen metrics ${metrics.widthPixels}x${metrics.heightPixels}")
+                return false
+            }
+
+            val midY = height * 0.5f
+            val (startX, endX) = when (direction.trim().lowercase()) {
+                "left" -> (width * 0.80f) to (width * 0.20f)
+                "right" -> (width * 0.20f) to (width * 0.80f)
+                else -> {
+                    Log.w(TAG, "swipeHorizontal: unsupported direction '$direction'")
+                    return false
+                }
+            }
+
+            val path = Path().apply {
+                moveTo(startX, midY)
+                lineTo(endX, midY)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, SWIPE_GESTURE_DURATION_MS)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            val dispatched = service.dispatchGesture(gesture, null, null)
+            Log.i(TAG, "swipeHorizontal($direction): (${startX.toInt()} -> ${endX.toInt()}, y=${midY.toInt()}) -> dispatched=$dispatched")
+            dispatched
+        } catch (e: Exception) {
+            Log.e(TAG, "swipeHorizontal('$direction') failed", e)
+            false
+        }
+    }
+
+    /**
      * Scrolls the first visible scrollable container in [direction] ("down"/"forward" or "up"/"backward").
      */
     fun scroll(direction: String): Boolean {
@@ -731,6 +769,7 @@ class ActionExecutor(
         private const val MAX_PARENT_HOPS = 6
         private const val MAX_SCROLL_SEARCH_DEPTH = 30
         private const val TAP_GESTURE_DURATION_MS = 15L
+        private const val SWIPE_GESTURE_DURATION_MS = 220L
         private val LEADING_CONNECTOR_REGEX = Regex("^(?:and|then)\\b\\s*|^,\\s*", RegexOption.IGNORE_CASE)
     }
 }

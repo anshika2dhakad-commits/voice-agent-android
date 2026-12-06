@@ -438,6 +438,9 @@ class FloatingOverlayService : Service() {
         }
 
         val vm = voiceManager ?: return
+        if (agentController.uiState.value.awaitingUserReply) {
+            agentController.cancelPendingQuestion("Replaced by new command")
+        }
         wakeWordManager?.pause()
         updateVisualState(OverlayVisualState.LISTENING, pillText = "Listening...")
         vm.startListening(
@@ -459,6 +462,9 @@ class FloatingOverlayService : Service() {
 
     private fun listenForReply() {
         val vm = voiceManager ?: return
+        if (agentController.uiState.value.awaitingUserReply) {
+            agentController.cancelPendingQuestion("Replaced by new command")
+        }
         wakeWordManager?.pause()
         updateVisualState(OverlayVisualState.LISTENING, pillText = "Listening for reply...")
         vm.startListening(
@@ -470,6 +476,7 @@ class FloatingOverlayService : Service() {
             onError = { errorMsg ->
                 if (!isServiceActive) return@startListening
                 Log.w(TAG, "Reply listening error: $errorMsg")
+                agentController.cancelPendingQuestion("Cancelled ($errorMsg)")
                 updateVisualState(OverlayVisualState.IDLE, pillText = null)
                 resumeWakeWordIfEnabled()
             }
@@ -498,10 +505,9 @@ class FloatingOverlayService : Service() {
                 return@start
             }
             if (agentController.uiState.value.awaitingUserReply) {
-                listenForReply()
-            } else {
-                listenForNewCommand()
+                agentController.cancelPendingQuestion("Reset by wake word")
             }
+            listenForNewCommand()
         }
         if (visualState != OverlayVisualState.IDLE || agentController.uiState.value.isRunning) {
             wakeWordManager?.pause()

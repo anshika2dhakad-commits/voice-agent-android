@@ -12,6 +12,8 @@ sealed class AgentAction {
     data class Click(val id: Int, val label: String = "", val reason: String) : AgentAction()
     data class Type(val id: Int, val text: String, val reason: String) : AgentAction()
     data class Scroll(val direction: String, val reason: String) : AgentAction()
+    data class SwipeLeft(val reason: String) : AgentAction()
+    data class SwipeRight(val reason: String) : AgentAction()
     data class GoBack(val reason: String) : AgentAction()
     data class GoHome(val reason: String) : AgentAction()
     data class Wait(val seconds: Int, val reason: String) : AgentAction()
@@ -44,6 +46,8 @@ object AgentPrompts {
         - {"action": "click", "id": 4, "label": "Rahul", "reason": "Selecting Rahul"}
         - {"action": "type", "id": 7, "text": "500", "reason": "Entering amount"}
         - {"action": "scroll", "direction": "down", "reason": "Looking for item"}
+        - {"action": "swipe_left", "reason": "Swiping to next photo or page"}
+        - {"action": "swipe_right", "reason": "Swiping to previous photo or page"}
         - {"action": "go_back", "reason": "Navigating back one screen"}
         - {"action": "go_home", "reason": "Exiting app to device home screen"}
         - {"action": "wait", "seconds": 5, "reason": "Waiting for load"}
@@ -54,7 +58,7 @@ object AgentPrompts {
         - Output ONLY raw JSON. No markdown, no code fences, no extra prose.
         - Only use element "id" numbers visible in the Current Screen list.
         - Batching rule: Only put multiple actions in "actions" if ALL targets are already visible on the CURRENT screen (e.g., `type` + `click`). Any click that opens a new screen, popup, or share sheet MUST be the last action in the batch.
-        - Use a SINGLE-item "actions" array for `open_app`, `open_play_store`, `scroll`, `go_back`, `go_home`, `wait`, `ask_user`, or `done` (since the screen will change or stop).
+        - Use a SINGLE-item "actions" array for `open_app`, `open_play_store`, `scroll`, `swipe_left`, `swipe_right`, `go_back`, `go_home`, `wait`, `ask_user`, or `done` (since the screen will change or stop).
         - Use `go_home` whenever the user wants to close/exit an app or return to the phone's home screen—do NOT click an in-app back button or return `done` while still inside an app.
         - Use `go_back` to press the Android system Back button.
         - Use `open_app` if the target app is not on screen. If `open_app` fails because it is not installed, do NOT guess alternate names more than once—immediately use `ask_user` to ask whether to install from Play Store.
@@ -196,6 +200,12 @@ object AgentPrompts {
                     reason = json.optString("reason", "Scrolling $direction")
                 )
             }
+            "swipe_left" -> AgentAction.SwipeLeft(
+                reason = json.optString("reason", "Swiping left")
+            )
+            "swipe_right" -> AgentAction.SwipeRight(
+                reason = json.optString("reason", "Swiping right")
+            )
             "go_back" -> AgentAction.GoBack(
                 reason = json.optString("reason", "Going back")
             )
