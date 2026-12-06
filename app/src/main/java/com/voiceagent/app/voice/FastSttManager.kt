@@ -193,10 +193,12 @@ class FastSttManager(private val context: Context) {
         val pcmOut = ByteArrayOutputStream(SAMPLE_RATE_HZ * 2 * 4)
         val samples = ShortArray(chunkSamples)
         var speechStarted = false
+        var speechAboveThresholdMs = 0L
 
         try {
             recorder.startRecording()
             val startMs = SystemClock.elapsedRealtime()
+            var prevChunkMs = startMs
             var lastSpeechMs = startMs
             var noiseFloorRms = BASE_SPEECH_RMS_THRESHOLD
 
@@ -214,11 +216,13 @@ class FastSttManager(private val context: Context) {
 
                 val rms = computeRms(samples, readCount)
                 val now = SystemClock.elapsedRealtime()
+                val chunkElapsedMs = (now - prevChunkMs).coerceIn(1L, 200L)
+                prevChunkMs = now
 
                 if (!speechStarted && (now - startMs) <= NOISE_CALIBRATION_WINDOW_MS) {
                     noiseFloorRms = (noiseFloorRms * 0.7) + (rms * 0.3)
                 }
-                val activeThreshold = maxOf(BASE_SPEECH_RMS_THRESHOLD, noiseFloorRms * 2.0)
+                val activeThreshold = maxOf(BASE_SPEECH_RMS_THRESHOLD, noiseFloorRms * 1.8)
                     .coerceAtMost(MAX_ADAPTIVE_THRESHOLD)
 
                 writeLittleEndianPcm(pcmOut, samples, readCount)
@@ -228,12 +232,16 @@ class FastSttManager(private val context: Context) {
                         speechStarted = true
                         Log.d(TAG, "FastStt speech started at ${now - startMs}ms (rms=${rms.toInt()})")
                     }
+                    speechAboveThresholdMs += chunkElapsedMs
                     lastSpeechMs = now
                 } else if (!speechStarted && (now - startMs) >= INITIAL_SPEECH_TIMEOUT_MS) {
                     Log.d(TAG, "FastStt timed out waiting for speech (${INITIAL_SPEECH_TIMEOUT_MS}ms)")
                     return null
                 } else if (speechStarted && (now - lastSpeechMs) >= SILENCE_STOP_MS) {
-                    Log.d(TAG, "FastStt stopped after ${SILENCE_STOP_MS}ms silence (total=${now - startMs}ms)")
+                    Log.d(
+                        TAG,
+                        "FastStt stopped after ${SILENCE_STOP_MS}ms silence (total=${now - startMs}ms, speechMs=$speechAboveThresholdMs)"
+                    )
                     break
                 }
 
@@ -260,7 +268,11 @@ class FastSttManager(private val context: Context) {
             }
         }
 
-        if (!speechStarted) {
+        if (!speechStarted || speechAboveThresholdMs < MIN_SPEECH_DURATION_MS) {
+            Log.d(
+                TAG,
+                "FastStt discarded capture: speechStarted=$speechStarted, speechMs=$speechAboveThresholdMs (<${MIN_SPEECH_DURATION_MS}ms)"
+            )
             return null
         }
 
@@ -661,9 +673,10 @@ class FastSttManager(private val context: Context) {
         private const val MAX_RECORD_MS = 12_000L
         private const val NOISE_CALIBRATION_WINDOW_MS = 150L
         private const val HAL_RETRY_DELAY_MS = 80L
-        private const val BASE_SPEECH_RMS_THRESHOLD = 420.0
-        private const val MAX_ADAPTIVE_THRESHOLD = 1_100.0
-        private const val MIN_VALID_PCM_BYTES = 3_200 // >= 100ms of 16kHz 16-bit mono audio
+        private const val BASE_SPEECH_RMS_THRESHOLD = 900.0
+        private const val MAX_ADAPTIVE_THRESHOLD = 1_800.0
+        private const val MIN_SPEECH_DURATION_MS = 250L
+        private const val MIN_VALID_PCM_BYTES = 8_000 // >= 250ms of 16kHz 16-bit mono audio
         private const val MAX_WHISPER_PROMPT_CHARS = 195
         private const val MAX_PROMPT_CONTACTS = 25
         private const val CONTACT_CACHE_TTL_MS = 10 * 60_000L

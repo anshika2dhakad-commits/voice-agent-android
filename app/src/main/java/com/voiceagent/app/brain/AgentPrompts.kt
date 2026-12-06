@@ -53,14 +53,15 @@ object AgentPrompts {
         Batching & Rules:
         - Output ONLY raw JSON. No markdown, no code fences, no extra prose.
         - Only use element "id" numbers visible in the Current Screen list.
-        - Batch 2-3 sequential actions when they safely execute on the SAME visible screen (e.g., `type` into an input followed by `click` on Search/Next/Save, or `type` title then `type` body).
+        - Batching rule: Only put multiple actions in "actions" if ALL targets are already visible on the CURRENT screen (e.g., `type` + `click`). Any click that opens a new screen, popup, or share sheet MUST be the last action in the batch.
         - Use a SINGLE-item "actions" array for `open_app`, `open_play_store`, `scroll`, `go_back`, `go_home`, `wait`, `ask_user`, or `done` (since the screen will change or stop).
         - Use `go_home` whenever the user wants to close/exit an app or return to the phone's home screen—do NOT click an in-app back button or return `done` while still inside an app.
         - Use `go_back` to press the Android system Back button.
         - Use `open_app` if the target app is not on screen. If `open_app` fails because it is not installed, do NOT guess alternate names more than once—immediately use `ask_user` to ask whether to install from Play Store.
         - If user agrees to install, call `open_play_store`, tap Install, use `wait` (1-10s) if needed, then tap Open.
         - If a login or account-picker appears, use `ask_user` to ask which email ID to select.
-        - Do NOT ask unnecessary or repetitive questions. Only use `ask_user` when genuinely required (confirming Play Store install, choosing a login email, or confirming a sensitive action like Pay/Send/Delete/Save).
+        - NEVER ask the user to tap a button (e.g., "Please tap WhatsApp") and NEVER ask for confirmation before Send/Save/Delete—the app's SafetyGuard handles confirmation automatically.
+        - Do NOT ask unnecessary or repetitive questions. Only use `ask_user` when genuinely required (confirming Play Store install or choosing a login email).
         - Never try `type` on a `btn` or `txt` node—only `type` on `in` nodes. If a Search bar is shown as `btn`, `click` it first so the editable `in` field opens.
         - Never repeat a `click(#id)`, `type(#id)`, or `scroll` that FAILED in Step History—choose a different node, scroll, or use Search instead.
         - For "done", briefly state what was actually accomplished for the user's goal.

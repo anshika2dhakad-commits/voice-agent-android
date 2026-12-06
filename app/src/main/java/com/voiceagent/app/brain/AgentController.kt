@@ -179,17 +179,17 @@ class AgentController(
             confirmedNodeId = null
             lastAskedQuestion = ""
             Log.i(TAG, "Loop cancelled on user refusal: $trimmedReply")
-            appendLog("Done: Cancelled as requested.")
+            appendLog("Done: Cancelled.")
             _uiState.update {
                 it.copy(
                     isRunning = false,
                     awaitingUserReply = false,
                     pendingQuestion = "",
-                    statusText = "Cancelled as requested.",
+                    statusText = "Cancelled.",
                     shortStatus = "Cancelled"
                 )
             }
-            _events.tryEmit(AgentEvent.Done("Cancelled as requested."))
+            _events.tryEmit(AgentEvent.Done("Cancelled."))
             return
         }
 
@@ -1251,6 +1251,7 @@ class AgentController(
 
         private val REFUSAL_PHRASES = setOf(
             "no",
+            "non",
             "no thanks",
             "no thank you",
             "nope",
@@ -1267,6 +1268,8 @@ class AgentController(
         private val REFUSAL_PREFIXES = listOf(
             "no,",
             "no ",
+            "non,",
+            "non ",
             "nope,",
             "nope ",
             "cancel ",
