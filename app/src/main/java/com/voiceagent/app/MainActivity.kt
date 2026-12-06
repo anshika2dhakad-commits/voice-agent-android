@@ -204,7 +204,7 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = "Voice Agent",
+            text = "Jarvis",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.SemiBold
         )
