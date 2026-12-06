@@ -65,10 +65,7 @@ object FileSearchManager {
     fun parseFileSearchCommand(command: String): FileSearchQuery? {
         val clean = command.trim().trimEnd('.', ',', '?', '!').trim()
         if (clean.isEmpty()) return null
-
-        if (LATEST_PDF_REGEX.matches(clean)) {
-            return FileSearchQuery(queryText = "", pdfOnly = true, downloadsOnly = false, latestOnly = true)
-        }
+        val lower = clean.lowercase()
 
         SEARCH_DOWNLOADS_REGEX.matchEntire(clean)?.let { match ->
             val q = match.groupValues[1].trim()
@@ -79,9 +76,19 @@ object FileSearchManager {
                     queryText = cleanedQ,
                     pdfOnly = wantsPdf,
                     downloadsOnly = true,
-                    latestOnly = cleanedQ.isEmpty()
+                    latestOnly = cleanedQ.isEmpty() ||
+                        cleanedQ.equals("latest", ignoreCase = true) ||
+                        cleanedQ.equals("recent", ignoreCase = true)
                 )
             }
+        }
+
+        if (lower.contains("latest pdf") ||
+            lower.contains("recent pdf") ||
+            lower.contains("newest pdf") ||
+            LATEST_PDF_REGEX.matches(clean)
+        ) {
+            return FileSearchQuery(queryText = "", pdfOnly = true, downloadsOnly = false, latestOnly = true)
         }
 
         NAMED_PDF_REGEX.matchEntire(clean)?.let { match ->

@@ -2,6 +2,7 @@ package com.voiceagent.app.brain
 
 import android.content.Context
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import com.voiceagent.app.accessibility.AgentAccessibilityService
 import com.voiceagent.app.knowledge.DocumentVault
@@ -10,6 +11,7 @@ import com.voiceagent.app.memory.SkillCache
 import com.voiceagent.app.memory.SkillMatch
 import com.voiceagent.app.memory.SkillStep
 import com.voiceagent.app.safety.SafetyGuard
+import com.voiceagent.app.voice.NumberOverlayManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -80,12 +82,14 @@ class AgentController(
     private var failedStepsInTask: Int = 0
     private var currentScreenHash: Int = 0
     private var confirmedNodeId: Int? = null
+    private var lastConfirmedSensitiveLabel: String = ""
+    private var lastConfirmedSensitiveScreenHash: Int = 0
     private var isReplayingSkill: Boolean = false
-    private var pendingConfirmClick: PendingClick? = null
+    private var pendingSensitiveAction: PendingSensitiveAction? = null
     private var pendingSkillConfirm: PendingSkillClick? = null
     private var activeJob: Job? = null
 
-    private data class PendingClick(
+    private data class PendingSensitiveAction(
         val step: Int,
         val modelUsed: String,
         val action: AgentAction
@@ -176,9 +180,11 @@ class AgentController(
         if (isRefusalReply(trimmedReply)) {
             activeJob?.cancel()
             activeJob = null
-            pendingConfirmClick = null
+            pendingSensitiveAction = null
             pendingSkillConfirm = null
             confirmedNodeId = null
+            lastConfirmedSensitiveLabel = ""
+            lastConfirmedSensitiveScreenHash = 0
             lastAskedQuestion = ""
             Log.i(TAG, "Loop cancelled on user refusal: $trimmedReply")
             appendLog("Done: Cancelled.")
@@ -206,9 +212,9 @@ class AgentController(
         }
 
         val skillPending = pendingSkillConfirm
-        val confirmedPending = pendingConfirmClick
+        val confirmedPending = pendingSensitiveAction
         pendingSkillConfirm = null
-        pendingConfirmClick = null
+        pendingSensitiveAction = null
         lastAskedQuestion = ""
         activeJob?.cancel()
 
@@ -261,13 +267,14 @@ class AgentController(
                     step = confirmedPending.step,
                     modelUsed = confirmedPending.modelUsed,
                     action = confirmedPending.action,
-                    service = service
+                    service = service,
+                    bypassSafetyGuard = true
                 )
                 confirmedNodeId = null
                 when (outcome.flow) {
                     StepOutcome.STOP -> return@launch
                     StepOutcome.SETTLE_OPEN -> waitForUiSettle(service, minWaitMs = 450L, maxWaitMs = 1200L)
-                    StepOutcome.SETTLE_ACTION -> waitForUiSettle(service, minWaitMs = 250L, maxWaitMs = 900L)
+                    StepOutcome.SETTLE_ACTION -> waitForUiSettle(service, minWaitMs = 450L, maxWaitMs = 1200L)
                     StepOutcome.NO_DELAY -> Unit
                 }
             } else {
@@ -290,7 +297,7 @@ class AgentController(
      */
     fun cancelPendingQuestion(statusText: String = "Idle") {
         val hadPending = _uiState.value.awaitingUserReply ||
-            pendingConfirmClick != null ||
+            pendingSensitiveAction != null ||
             pendingSkillConfirm != null ||
             lastAskedQuestion.isNotEmpty()
         activeJob?.cancel()
@@ -350,8 +357,10 @@ class AgentController(
         lastAskedQuestion = ""
         originalGoalForLearning = ""
         confirmedNodeId = null
+        lastConfirmedSensitiveLabel = ""
+        lastConfirmedSensitiveScreenHash = 0
         isReplayingSkill = false
-        pendingConfirmClick = null
+        pendingSensitiveAction = null
         pendingSkillConfirm = null
     }
 
@@ -1092,7 +1101,8 @@ class AgentController(
         step: Int,
         modelUsed: String,
         action: AgentAction,
-        service: AgentAccessibilityService
+        service: AgentAccessibilityService,
+        bypassSafetyGuard: Boolean = false
     ): ActionExecutionOutcome {
         return when (action) {
             is AgentAction.Done -> {
@@ -1193,9 +1203,11 @@ class AgentController(
                 label = action.label,
                 reason = action.reason,
                 actionName = "click",
+                displayVerb = "tap",
                 pendingAction = action,
                 checkPlayStoreInstall = true,
                 recordSkillOnSuccess = true,
+                bypassSafetyGuard = bypassSafetyGuard,
                 service = service
             ) { targetId, targetLabel -> clickById(targetId, targetLabel) }
             is AgentAction.LongPress -> executeTargetedGestureAction(
@@ -1205,9 +1217,11 @@ class AgentController(
                 label = action.label,
                 reason = action.reason,
                 actionName = "long_press",
+                displayVerb = "long-press",
                 pendingAction = action,
                 checkPlayStoreInstall = false,
                 recordSkillOnSuccess = false,
+                bypassSafetyGuard = bypassSafetyGuard,
                 service = service
             ) { targetId, targetLabel -> longPressById(targetId, targetLabel) }
             is AgentAction.DoubleTap -> executeTargetedGestureAction(
@@ -1217,9 +1231,11 @@ class AgentController(
                 label = action.label,
                 reason = action.reason,
                 actionName = "double_tap",
+                displayVerb = "double-tap",
                 pendingAction = action,
                 checkPlayStoreInstall = false,
                 recordSkillOnSuccess = false,
+                bypassSafetyGuard = bypassSafetyGuard,
                 service = service
             ) { targetId, targetLabel -> doubleTapById(targetId, targetLabel) }
             is AgentAction.Type -> {
@@ -1311,7 +1327,50 @@ class AgentController(
                 recordStep(step, modelUsed, "go_home — ${action.reason}", action.reason, success)
                 ActionExecutionOutcome(StepOutcome.SETTLE_OPEN, succeeded = success)
             }
+            is AgentAction.ShowNumbers -> {
+                val message = when {
+                    service.isBlockedScreen() ->
+                        "Cannot show numbers on protected banking or password screens."
+                    !Settings.canDrawOverlays(service) ->
+                        "Please enable Display over other apps permission to show numbers."
+                    else -> {
+                        val count = NumberOverlayManager.showNumbers(service)
+                        if (count > 0) {
+                            "Showing $count numbered items. Say click or long press followed by a number."
+                        } else {
+                            "No clickable items found on screen."
+                        }
+                    }
+                }
+                completeTerminalUiMessage(step, modelUsed, "show_numbers", message)
+            }
+            is AgentAction.HideNumbers -> {
+                NumberOverlayManager.hideNumbers()
+                completeTerminalUiMessage(step, modelUsed, "hide_numbers", "Hid numbered items.")
+            }
         }
+    }
+
+    private fun completeTerminalUiMessage(
+        step: Int,
+        modelUsed: String,
+        actionLabel: String,
+        message: String
+    ): ActionExecutionOutcome {
+        val logLine = "Step $step/$MAX_STEPS [$modelUsed] $actionLabel -> Done: $message"
+        Log.i(TAG, logLine)
+        appendLog(logLine)
+        _uiState.update {
+            it.copy(
+                isRunning = false,
+                awaitingUserReply = false,
+                pendingQuestion = "",
+                statusText = message,
+                shortStatus = message
+            )
+        }
+        _events.tryEmit(AgentEvent.Done(message))
+        return ActionExecutionOutcome(StepOutcome.STOP, succeeded = true)
     }
 
     private suspend fun executeTargetedGestureAction(
@@ -1321,9 +1380,11 @@ class AgentController(
         label: String,
         reason: String,
         actionName: String,
+        displayVerb: String,
         pendingAction: AgentAction,
         checkPlayStoreInstall: Boolean,
         recordSkillOnSuccess: Boolean,
+        bypassSafetyGuard: Boolean,
         service: AgentAccessibilityService,
         executorBlock: com.voiceagent.app.accessibility.ActionExecutor.(Int, String) -> Boolean
     ): ActionExecutionOutcome {
@@ -1334,12 +1395,21 @@ class AgentController(
             ""
         }
         val effectiveLabel = label.ifBlank { nodeLabel }
+        val normalizedEffective = effectiveLabel.trim().lowercase()
+        val sameScreenConfirmed = normalizedEffective.isNotEmpty() &&
+            lastConfirmedSensitiveLabel == normalizedEffective &&
+            lastConfirmedSensitiveScreenHash == currentScreenHash
+        val isSafetyBypassed = bypassSafetyGuard || confirmedNodeId == id || sameScreenConfirmed
 
         if ((SafetyGuard.isSensitiveAction(nodeLabel) || SafetyGuard.isSensitiveAction(label)) &&
-            confirmedNodeId != id
+            !isSafetyBypassed
         ) {
-            val question = "Should I $actionName $effectiveLabel?"
-            pendingConfirmClick = PendingClick(step = step, modelUsed = modelUsed, action = pendingAction)
+            val question = "Should I $displayVerb $effectiveLabel?"
+            pendingSensitiveAction = PendingSensitiveAction(
+                step = step,
+                modelUsed = modelUsed,
+                action = pendingAction
+            )
             lastAskedQuestion = question
             val logLine = "Step $step/$MAX_STEPS [safety]: Sensitive action '$effectiveLabel' — asking confirmation."
             Log.i(TAG, logLine)
@@ -1359,6 +1429,10 @@ class AgentController(
 
         if (confirmedNodeId == id) {
             confirmedNodeId = null
+        }
+        if (bypassSafetyGuard && normalizedEffective.isNotEmpty()) {
+            lastConfirmedSensitiveLabel = normalizedEffective
+            lastConfirmedSensitiveScreenHash = currentScreenHash
         }
 
         val isInstallClick = checkPlayStoreInstall &&
@@ -1502,11 +1576,7 @@ class AgentController(
     }
 
     private fun isAffirmativeReply(reply: String): Boolean {
-        val normalized = reply.trim().lowercase().replace(Regex("[.!?,]+$"), "").trim()
-        if (normalized in AFFIRMATIVE_PHRASES) {
-            return true
-        }
-        return AFFIRMATIVE_PREFIXES.any { prefix -> normalized.startsWith(prefix) }
+        return isAffirmativeReplyNormalized(reply)
     }
 
     private fun setIdleError(message: String) {
@@ -1634,6 +1704,8 @@ class AgentController(
             "ok",
             "okay",
             "confirm",
+            "send",
+            "send it",
             "go ahead",
             "sure",
             "do it",
@@ -1645,13 +1717,27 @@ class AgentController(
             "yes,",
             "yes ",
             "yeah ",
+            "yep ",
             "ok,",
             "ok ",
             "okay,",
             "okay ",
             "confirm ",
+            "send ",
+            "do it",
             "go ahead"
         )
+
+        /**
+         * Pure classifier checking whether a short confirmation reply is affirmative.
+         */
+        internal fun isAffirmativeReplyNormalized(reply: String): Boolean {
+            val normalized = reply.trim().lowercase().replace(Regex("[.!?,]+$"), "").trim()
+            if (normalized in AFFIRMATIVE_PHRASES) {
+                return true
+            }
+            return AFFIRMATIVE_PREFIXES.any { prefix -> normalized.startsWith(prefix) }
+        }
 
         private const val VAULT_QA_SYSTEM_PROMPT =
             """You answer questions strictly using ONLY the provided Saved Document Excerpts.

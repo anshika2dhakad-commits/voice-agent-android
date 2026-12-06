@@ -131,4 +131,40 @@ class LocalCommandRouterTest {
         )
         assertNull(LocalCommandRouter.parseOverlayOrGestureCommand("open whatsapp"))
     }
+
+    @Test
+    fun broadenedLocalCommands_andConfirmationReplies_areMatchedCorrectly() {
+        assertEquals(
+            LocalOverlayOrGestureAction.ShowNumbers,
+            LocalCommandRouter.parseOverlayOrGestureCommand("number the screen")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.ShowNumbers,
+            LocalCommandRouter.parseOverlayOrGestureCommand("numbers on the screen")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.ShowNumbers,
+            LocalCommandRouter.parseOverlayOrGestureCommand("label screen")
+        )
+
+        val searchLatest = FileSearchManager.parseFileSearchCommand("can you search the latest pdf")
+        assertNotNull(searchLatest)
+        assertTrue(searchLatest?.pdfOnly == true)
+        assertTrue(searchLatest?.latestOnly == true)
+
+        assertTrue(LocalCommandRouter.isOpenDialerCommand("dial a number"))
+        assertTrue(LocalCommandRouter.isOpenDialerCommand("dialer"))
+        assertTrue(LocalCommandRouter.isOpenDialerCommand("dialer number"))
+        assertTrue(LocalCommandRouter.isOpenDialerCommand("open dialer"))
+        assertFalse(LocalCommandRouter.isOpenDialerCommand("call Rahul"))
+
+        assertEquals("up" to 5, LocalCommandRouter.parseScrollCommand("up 5 times"))
+        assertEquals("up" to 5, LocalCommandRouter.parseScrollCommand("go to the top"))
+        assertEquals("up" to 5, LocalCommandRouter.parseScrollCommand("go to top"))
+        assertEquals("down" to 3, LocalCommandRouter.parseScrollCommand("scroll down 3 times"))
+
+        for (reply in listOf("yes", "yeah", "yep", "confirm", "ok", "send", "do it")) {
+            assertTrue("Expected affirmative reply for '$reply'", AgentController.isAffirmativeReplyNormalized(reply))
+        }
+    }
 }

@@ -897,6 +897,11 @@ class LocalCommandRouter {
         lower: String,
         context: Context
     ): RouteResult? {
+        if (isOpenDialerCommand(lower)) {
+            val intent = Intent(Intent.ACTION_DIAL)
+            return launchIntent(context, intent, "Opened dialer.", "open dialer")
+        }
+
         val match = DIAL_REGEX.matchEntire(lower) ?: return null
         val rawNumber = match.groupValues[1].trim()
         val sanitized = rawNumber.filterIndexed { index, ch ->
@@ -1052,27 +1057,20 @@ class LocalCommandRouter {
             }
         }
 
-        val multiScrollMatch = MULTI_SCROLL_REGEX.matchEntire(lower)
-        if (multiScrollMatch != null) {
-            val direction = multiScrollMatch.groupValues[1].lowercase()
-            val count = parseScrollCount(multiScrollMatch.groupValues[2])
-            if (count != null) {
-                var anySucceeded = false
-                for (i in 1..count) {
-                    if (service.executeAction { scroll(direction) }) {
-                        anySucceeded = true
-                    }
-                    if (i < count) {
-                        delay(MULTI_SCROLL_DELAY_MS)
-                    }
-                }
-                return if (anySucceeded) {
-                    service.invalidateUiCache()
-                    RouteResult.Handled("Scrolled $direction $count times.")
-                } else {
-                    RouteResult.NotHandled
-                }
+        val scrollTuple = parseScrollCommand(lower)
+        if (scrollTuple != null) {
+            val (direction, count) = scrollTuple
+            val successMsg = if (lower in GO_TO_TOP_PHRASES) {
+                "Scrolled to the top."
+            } else {
+                "Scrolled $direction $count times."
             }
+            return executeRepeatedScroll(
+                direction = direction,
+                count = count,
+                service = service,
+                successMessage = successMsg
+            )
         }
 
         if (lower == "scroll down" || lower == "scroll up") {
@@ -1113,6 +1111,29 @@ class LocalCommandRouter {
         }
 
         return null
+    }
+
+    private suspend fun executeRepeatedScroll(
+        direction: String,
+        count: Int,
+        service: AgentAccessibilityService,
+        successMessage: String
+    ): RouteResult {
+        var anySucceeded = false
+        for (i in 1..count) {
+            if (service.executeAction { scroll(direction) }) {
+                anySucceeded = true
+            }
+            if (i < count) {
+                delay(MULTI_SCROLL_DELAY_MS)
+            }
+        }
+        return if (anySucceeded) {
+            service.invalidateUiCache()
+            RouteResult.Handled(successMessage)
+        } else {
+            RouteResult.NotHandled
+        }
     }
 
     private suspend fun handleMultiStepPreExecution(
@@ -1330,6 +1351,53 @@ class LocalCommandRouter {
             }
         }
 
+        /**
+         * Parses shorthand multi-scroll (`"(scroll )?(up|down) <N> times"`) and top-scroll aliases.
+         */
+        fun parseScrollCommand(rawCommand: String): Pair<String, Int>? {
+            val lower = normalizeCommandText(rawCommand)
+                .lowercase()
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (lower.isEmpty()) return null
+
+            if (lower in GO_TO_TOP_PHRASES) {
+                return "up" to GO_TO_TOP_SCROLL_COUNT
+            }
+            val match = MULTI_SCROLL_REGEX.matchEntire(lower) ?: return null
+            val direction = match.groupValues[1].lowercase()
+            val count = parseScrollCount(match.groupValues[2]) ?: return null
+            return direction to count
+        }
+
+        /**
+         * Returns true when [rawCommand] asks to open the system dialer directly.
+         */
+        fun isOpenDialerCommand(rawCommand: String): Boolean {
+            val lower = normalizeCommandText(rawCommand)
+                .lowercase()
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            return lower in OPEN_DIALER_PHRASES
+        }
+
+        private const val GO_TO_TOP_SCROLL_COUNT = 5
+
+        private val GO_TO_TOP_PHRASES = setOf(
+            "go to top",
+            "go to the top",
+            "scroll to top",
+            "scroll to the top"
+        )
+
+        private val OPEN_DIALER_PHRASES = setOf(
+            "dial a number",
+            "dialer",
+            "dialer number",
+            "open dialer",
+            "open phone dialer"
+        )
+
         private val SWIPE_LEFT_PHRASES = setOf(
             "swipe left",
             "next photo",
@@ -1341,7 +1409,7 @@ class LocalCommandRouter {
             "previous picture"
         )
         private val MULTI_SCROLL_REGEX = Regex(
-            "^scroll\\s+(up|down)\\s+(10|[2-9]|two|three|four|five|six|seven|eight|nine|ten)\\s+times?$",
+            "^(?:scroll\\s+)?(up|down)\\s+(10|[2-9]|two|three|four|five|six|seven|eight|nine|ten)\\s+times?$",
             RegexOption.IGNORE_CASE
         )
 
@@ -1550,6 +1618,15 @@ class LocalCommandRouter {
         private val SHOW_NUMBERS_PHRASES = setOf(
             "show numbers",
             "number items",
+            "number the screen",
+            "number screen",
+            "numbers on screen",
+            "numbers on the screen",
+            "put numbers",
+            "put numbers on screen",
+            "put numbers on the screen",
+            "label screen",
+            "label the screen",
             "show clickable items",
             "show number overlay",
             "show numbers overlay"

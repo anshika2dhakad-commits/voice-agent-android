@@ -675,8 +675,8 @@ class FastSttManager(private val context: Context) {
         private const val HAL_RETRY_DELAY_MS = 80L
         private const val BASE_SPEECH_RMS_THRESHOLD = 900.0
         private const val MAX_ADAPTIVE_THRESHOLD = 1_800.0
-        private const val MIN_SPEECH_DURATION_MS = 150L
-        private const val MIN_VALID_PCM_BYTES = 4_800 // >= 150ms of 16kHz 16-bit mono audio
+        private const val MIN_SPEECH_DURATION_MS = 100L
+        private const val MIN_VALID_PCM_BYTES = 3_200 // >= 100ms of 16kHz 16-bit mono audio
         private const val MAX_WHISPER_PROMPT_CHARS = 195
         private const val MAX_PROMPT_CONTACTS = 25
         private const val CONTACT_CACHE_TTL_MS = 10 * 60_000L

@@ -19,6 +19,8 @@ sealed class AgentAction {
     data class ZoomIn(val reason: String) : AgentAction()
     data class ZoomOut(val reason: String) : AgentAction()
     data class Drag(val fromId: Int, val toId: Int, val reason: String) : AgentAction()
+    data class ShowNumbers(val reason: String) : AgentAction()
+    data class HideNumbers(val reason: String) : AgentAction()
     data class GoBack(val reason: String) : AgentAction()
     data class GoHome(val reason: String) : AgentAction()
     data class Wait(val seconds: Int, val reason: String) : AgentAction()
@@ -58,6 +60,8 @@ object AgentPrompts {
         - {"action": "zoom_in", "reason": "Zooming in on screen center"}
         - {"action": "zoom_out", "reason": "Zooming out on screen center"}
         - {"action": "drag", "from_id": 4, "to_id": 9, "reason": "Dragging element onto target"}
+        - {"action": "show_numbers", "reason": "Displaying numbered click badges on screen"}
+        - {"action": "hide_numbers", "reason": "Hiding numbered click badges"}
         - {"action": "go_back", "reason": "Navigating back one screen"}
         - {"action": "go_home", "reason": "Exiting app to device home screen"}
         - {"action": "wait", "seconds": 5, "reason": "Waiting for load"}
@@ -68,8 +72,11 @@ object AgentPrompts {
         - Output ONLY raw JSON. No markdown, no code fences, no extra prose.
         - Only use element "id" numbers visible in the Current Screen list.
         - Batching rule: Only put multiple actions in "actions" if ALL targets are already visible on the CURRENT screen (e.g., `type` + `click`). Any click that opens a new screen, popup, or share sheet MUST be the last action in the batch.
-        - Use a SINGLE-item "actions" array for `open_app`, `open_play_store`, `long_press`, `double_tap`, `scroll`, `swipe_left`, `swipe_right`, `zoom_in`, `zoom_out`, `drag`, `go_back`, `go_home`, `wait`, `ask_user`, or `done` (since the screen will change or stop).
+        - Use a SINGLE-item "actions" array for `open_app`, `open_play_store`, `long_press`, `double_tap`, `scroll`, `swipe_left`, `swipe_right`, `zoom_in`, `zoom_out`, `drag`, `show_numbers`, `hide_numbers`, `go_back`, `go_home`, `wait`, `ask_user`, or `done` (since the screen will change or stop).
         - Use `long_press` when uninstalling apps from the home screen, selecting multiple photos, or opening long-press menus.
+        - Use `show_numbers` / `hide_numbers` immediately whenever the user asks to show/put/label numbers on the screen or hide/remove numbers—never ask for confirmation.
+        - When the user asks to open an app (e.g., Contacts), return "done" immediately once that app is open—NEVER ask "Which app would you like me to open next?".
+        - In WhatsApp or Share flows, selecting a contact only opens the preview/caption screen. NEVER return "done" until you have actually tapped the Send button.
         - Use `go_home` whenever the user wants to close/exit an app or return to the phone's home screen—do NOT click an in-app back button or return `done` while still inside an app.
         - Use `go_back` to press the Android system Back button.
         - Use `open_app` if the target app is not on screen. If `open_app` fails because it is not installed, do NOT guess alternate names more than once—immediately use `ask_user` to ask whether to install from Play Store.
@@ -232,6 +239,12 @@ object AgentPrompts {
                     )
                 }
             }
+            "show_numbers" -> AgentAction.ShowNumbers(
+                reason = json.optString("reason", "Showing numbered badges")
+            )
+            "hide_numbers" -> AgentAction.HideNumbers(
+                reason = json.optString("reason", "Hiding numbered badges")
+            )
             "go_back" -> AgentAction.GoBack(
                 reason = json.optString("reason", "Going back")
             )
