@@ -117,4 +117,13 @@ class SafetyGuardTest {
         }
         assertTrue(logFile.length() <= 2048L)
     }
+
+    @Test
+    fun redactSensitiveText_masksGeminiAndGroqApiKeys() {
+        val raw = "Gemini AIzaSyD8x9K2mPqR7tVwXyZ1234567890abcd and Groq gsk_1234567890abcdefABCDEF1234"
+        val redacted = SafetyGuard.redactSensitiveText(raw)
+        assertFalse(redacted.contains("AIzaSyD8x9K2"))
+        assertFalse(redacted.contains("gsk_1234567890"))
+        assertTrue(redacted.contains("[REDACTED]"))
+    }
 }

@@ -221,9 +221,14 @@ class GroqClient {
             put("model", model)
             put("messages", messages)
             put("temperature", 0.1)
-            put("max_tokens", MAX_TOKENS)
             if (model.contains("gpt-oss", ignoreCase = true)) {
+                put("max_completion_tokens", GPT_OSS_MAX_COMPLETION_TOKENS)
                 put("reasoning_effort", "low")
+                if (useJsonObjectFormat) {
+                    put("reasoning_format", "hidden")
+                }
+            } else {
+                put("max_tokens", MAX_TOKENS)
             }
             if (useJsonObjectFormat) {
                 put("response_format", JSONObject().put("type", "json_object"))
@@ -309,6 +314,7 @@ class GroqClient {
         private const val TAG = "VoiceAgent"
         private const val ENDPOINT_URL = "https://api.groq.com/openai/v1/chat/completions"
         private const val MAX_TOKENS = 512
+        private const val GPT_OSS_MAX_COMPLETION_TOKENS = 1024
         private const val RATE_LIMIT_COOLDOWN_MS = 15_000L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val RETRYABLE_HTTP_CODES = setOf(400, 404, 429, 503)
@@ -320,8 +326,8 @@ class GroqClient {
             .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
             .build()
 
         const val MODEL_ACCURATE_120B = "openai/gpt-oss-120b"

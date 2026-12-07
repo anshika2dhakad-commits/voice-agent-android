@@ -426,6 +426,7 @@ class AgentController(
     }
 
     private suspend fun CoroutineScope.runCommand(apiKey: String, rawGoal: String) {
+        FileLogger.i(TAG, "Command: $rawGoal")
         val service = AgentAccessibilityService.instance
         if (service == null) {
             finishWithError("Accessibility Service disconnected.")
@@ -542,7 +543,7 @@ class AgentController(
         service: AgentAccessibilityService
     ): Boolean {
         val decomposition = try {
-            taskDecomposer.decompose(service, resolvedGoal)
+            taskDecomposer.decompose(resolvedGoal)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -552,7 +553,6 @@ class AgentController(
 
         val subTasks = when (decomposition) {
             is DecompositionOutcome.RegexSplit -> decomposition.subTasks
-            is DecompositionOutcome.OfflineLlm -> decomposition.subTasks
             DecompositionOutcome.FallbackToCloud -> return false
         }
 
@@ -561,12 +561,7 @@ class AgentController(
             val arg = task.target.ifEmpty { task.query.ifEmpty { task.text } }
             if (arg.isNotEmpty()) "${task.type.wireName}($arg)" else task.type.wireName
         }
-        val sourceTag = if (decomposition is DecompositionOutcome.OfflineLlm) {
-            decomposition.choice.displayName
-        } else {
-            "regex"
-        }
-        appendLog("Step 0 [decompose:$sourceTag]: $planSummary")
+        appendLog("Step 0 [decompose:regex]: $planSummary")
 
         val allPureLocal = subTasks.all {
             it.type == SubTaskType.OPEN_APP ||
@@ -574,7 +569,7 @@ class AgentController(
                 it.type == SubTaskType.SCROLL
         }
         if (!allPureLocal) {
-            stepHistory.add("Planned steps ($sourceTag): $planSummary")
+            stepHistory.add("Planned steps (regex): $planSummary")
             return false
         }
 
@@ -596,7 +591,7 @@ class AgentController(
             delay(500L)
         }
         if (executedAny) {
-            finishHandledGoal(resolvedGoal, "Done.", service, stepLabel = "Step 0 [$sourceTag]")
+            finishHandledGoal(resolvedGoal, "Done.", service, stepLabel = "Step 0 [regex]")
             return true
         }
         return false
@@ -1097,6 +1092,11 @@ class AgentController(
         brainMode: String,
         systemPrompt: String = AgentPrompts.SYSTEM_PROMPT
     ): BrainTurnResult {
+        val geminiKeys = GeminiClient.parseApiKeys(geminiApiKey).ifEmpty {
+            AgentAccessibilityService.instance?.let { GeminiClient.getConfiguredKeys(it) }.orEmpty()
+        }
+        val errors = mutableListOf<String>()
+
         if (brainMode == BRAIN_MODE_ULTRA_FAST) {
             if (currentGroqApiKey.isNotEmpty()) {
                 when (val groqResult = groqClient.generateAction(
@@ -1112,34 +1112,37 @@ class AgentController(
                         )
                     }
                     is GroqResult.Failure -> {
+                        errors.add("Groq: ${groqResult.message}")
                         Log.w(TAG, "Groq Ultra-Fast failed (${groqResult.message}); falling back to Gemini.")
-                        if (geminiApiKey.isEmpty()) {
-                            return BrainTurnResult.Error("Groq failed (${groqResult.message}) and no Gemini API key is set.")
-                        }
                     }
                 }
             }
 
-            val geminiStartMs = SystemClock.elapsedRealtime()
-            return when (val geminiResult = geminiClient.generateAction(
-                apiKey = geminiApiKey,
-                systemPrompt = systemPrompt,
-                userPrompt = userPrompt,
-                models = geminiModels
-            )) {
-                is GeminiResult.Success -> {
-                    val latencyMs = SystemClock.elapsedRealtime() - geminiStartMs
-                    BrainTurnResult.Success(
-                        rawJson = geminiResult.rawJson,
-                        providerLabel = "gemini/${geminiResult.modelUsed}, ${latencyMs}ms"
-                    )
+            if (geminiKeys.isNotEmpty()) {
+                val geminiStartMs = SystemClock.elapsedRealtime()
+                when (val geminiResult = geminiClient.generateAction(
+                    apiKeys = geminiKeys,
+                    systemPrompt = systemPrompt,
+                    userPrompt = userPrompt,
+                    models = geminiModels
+                )) {
+                    is GeminiResult.Success -> {
+                        val latencyMs = SystemClock.elapsedRealtime() - geminiStartMs
+                        return BrainTurnResult.Success(
+                            rawJson = geminiResult.rawJson,
+                            providerLabel = "gemini/${geminiResult.modelUsed}, ${latencyMs}ms"
+                        )
+                    }
+                    is GeminiResult.Error -> errors.add("Gemini: ${geminiResult.message}")
                 }
-                is GeminiResult.Error -> BrainTurnResult.Error(geminiResult.message)
             }
+
+            return BrainTurnResult.Error(
+                errors.joinToString(" | ").ifBlank { "No Groq or Gemini API key configured." }
+            )
         }
 
-        // Accurate (Default): 120B -> Gemini Flash-Lite -> 20B
-        var lastError = ""
+        // Accurate (Default): 120B -> Gemini Flash-Lite (all keys) -> 20B
         if (currentGroqApiKey.isNotEmpty()) {
             when (val groq120 = groqClient.generateAction(
                 apiKey = currentGroqApiKey,
@@ -1154,16 +1157,16 @@ class AgentController(
                     )
                 }
                 is GroqResult.Failure -> {
-                    lastError = groq120.message
+                    errors.add("Groq 120B: ${groq120.message}")
                     Log.w(TAG, "Groq 120B failed (${groq120.message}); trying Gemini before 20B.")
                 }
             }
         }
 
-        if (geminiApiKey.isNotEmpty()) {
+        if (geminiKeys.isNotEmpty()) {
             val geminiStartMs = SystemClock.elapsedRealtime()
             when (val geminiResult = geminiClient.generateAction(
-                apiKey = geminiApiKey,
+                apiKeys = geminiKeys,
                 systemPrompt = systemPrompt,
                 userPrompt = userPrompt,
                 models = geminiModels
@@ -1176,7 +1179,7 @@ class AgentController(
                     )
                 }
                 is GeminiResult.Error -> {
-                    lastError = geminiResult.message
+                    errors.add("Gemini: ${geminiResult.message}")
                     Log.w(TAG, "Gemini fallback failed (${geminiResult.message}); trying Groq 20B.")
                 }
             }
@@ -1195,13 +1198,13 @@ class AgentController(
                         providerLabel = "groq/${groq20.modelUsed}, ${groq20.latencyMs}ms"
                     )
                 }
-                is GroqResult.Failure -> {
-                    lastError = groq20.message
-                }
+                is GroqResult.Failure -> errors.add("Groq 20B: ${groq20.message}")
             }
         }
 
-        return BrainTurnResult.Error(lastError.ifEmpty { "No configured brain provider succeeded." })
+        return BrainTurnResult.Error(
+            errors.joinToString(" | ").ifBlank { "No Groq or Gemini API key configured." }
+        )
     }
 
     private suspend fun executeActionBatch(

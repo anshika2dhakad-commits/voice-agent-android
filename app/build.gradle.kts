@@ -13,6 +13,12 @@ if (keystorePropertiesFile.exists()) {
     FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
 }
 
+val localPropertiesFile = rootProject.file("local.properties")
+val localProperties = Properties()
+if (localPropertiesFile.exists()) {
+    FileInputStream(localPropertiesFile).use { localProperties.load(it) }
+}
+
 android {
     namespace = "com.voiceagent.app"
     compileSdk = 35
@@ -23,6 +29,10 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
+        val defaultGeminiKey = localProperties.getProperty("GEMINI_API_KEY", "").replace("\"", "\\\"")
+        val defaultGeminiKeys = localProperties.getProperty("GEMINI_API_KEYS", "").replace("\"", "\\\"")
+        buildConfigField("String", "GEMINI_API_KEY", "\"$defaultGeminiKey\"")
+        buildConfigField("String", "GEMINI_API_KEYS", "\"$defaultGeminiKeys\"")
     }
 
     signingConfigs {
@@ -64,6 +74,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     testOptions {
@@ -103,7 +114,6 @@ dependencies {
     implementation("net.java.dev.jna:jna:5.13.0@aar")
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
     implementation("com.google.mlkit:text-recognition:16.0.1")
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.16.1")
 
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")

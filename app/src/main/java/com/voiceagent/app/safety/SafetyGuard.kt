@@ -144,6 +144,10 @@ object SafetyGuard {
         RegexOption.IGNORE_CASE
     )
 
+    // Gemini API keys (AIza...) and Groq API keys (gsk_...)
+    private val GEMINI_API_KEY_REGEX: Regex = Regex("AIza[0-9A-Za-z\\-_]{25,}")
+    private val GROQ_API_KEY_REGEX: Regex = Regex("gsk_[0-9A-Za-z]{20,}")
+
     /**
      * Loads saved excluded folders and custom redacted keywords into memory.
      */
@@ -470,6 +474,8 @@ object SafetyGuard {
         result = CARD_NUMBER_REGEX.replace(result, "[REDACTED]")
         result = AADHAAR_REGEX.replace(result, "[REDACTED]")
         result = PAN_REGEX.replace(result, "[REDACTED]")
+        result = GEMINI_API_KEY_REGEX.replace(result, "[REDACTED]")
+        result = GROQ_API_KEY_REGEX.replace(result, "[REDACTED]")
 
         val keywords = customKeywords ?: getCustomRedactedKeywords(context)
         for (keyword in keywords) {

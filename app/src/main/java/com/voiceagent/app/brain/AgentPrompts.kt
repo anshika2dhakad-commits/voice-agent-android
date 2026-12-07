@@ -89,6 +89,7 @@ object AgentPrompts {
         - Always include `"label"` (the exact visible text or content-description) on every `click` action, e.g. `{"action":"click","id":12,"label":"Anshu"}`.
         - When selecting a contact or item (e.g., "Anshu"), match the EXACT name. NEVER click a similar name (like "Anshika"). If the exact name is not visible on screen, tap Search and type it.
         - When asked to read or summarize something on screen, put the ACTUAL content in the "done" message—never say "Read the items currently visible."
+        - NEVER return "done" claiming you performed a physical UI action (like drawing on a canvas or tapping a button) unless you actually executed that action in stepHistory. If an action like freehand drawing is unsupported, say so honestly.
         - Never repeat a `click(#id)`, `type(#id)`, or `scroll` that FAILED in Step History—choose a different node, scroll, or use Search instead.
         - For "done", briefly state what was actually accomplished for the user's goal.
         - Check Recent Notes & User Memory FIRST before opening Clock, Calendar, or other apps—if the user asks about a saved schedule, reminder, or personal fact found there, answer immediately with `done`.

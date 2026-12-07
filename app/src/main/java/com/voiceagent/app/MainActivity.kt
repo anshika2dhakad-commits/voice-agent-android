@@ -34,7 +34,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -64,8 +63,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.voiceagent.app.accessibility.AgentAccessibilityService
 import com.voiceagent.app.brain.AgentController
-import com.voiceagent.app.brain.OfflineLlmManager
-import com.voiceagent.app.brain.OfflineModelChoice
+import com.voiceagent.app.brain.GeminiClient
 import com.voiceagent.app.knowledge.DocumentVault
 import com.voiceagent.app.knowledge.VaultDocument
 import com.voiceagent.app.memory.CustomRoutine
@@ -96,8 +94,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         FileLogger.init(applicationContext)
         SafetyGuard.init(this)
-        OfflineLlmManager.init(this)
         lifecycleScope.launch(Dispatchers.IO) {
+            cleanupLeftoverOfflineModels(applicationContext)
             DocumentVault.init(this@MainActivity)
             _vaultDocuments.value = DocumentVault.listDocuments(this@MainActivity)
         }
@@ -185,8 +183,9 @@ private fun VoiceAgentScreen(agentController: AgentController) {
     var hasContactsPermission by remember { mutableStateOf(hasPermission(context, Manifest.permission.READ_CONTACTS)) }
     var hasCallPhonePermission by remember { mutableStateOf(hasPermission(context, Manifest.permission.CALL_PHONE)) }
 
-    var apiKey by remember { mutableStateOf(prefs.getString(KEY_API_KEY, "").orEmpty()) }
-    var showApiKey by remember { mutableStateOf(false) }
+    var geminiKeys by remember { mutableStateOf(GeminiClient.getConfiguredKeys(context)) }
+    var newGeminiKeyInput by remember { mutableStateOf("") }
+    var apiKey by remember(geminiKeys) { mutableStateOf(geminiKeys.joinToString("\n")) }
     var groqApiKey by remember { mutableStateOf(prefs.getString(KEY_GROQ_API_KEY, "").orEmpty()) }
     var showGroqKey by remember { mutableStateOf(false) }
     var showFloatingIcon by remember {
@@ -242,18 +241,9 @@ private fun VoiceAgentScreen(agentController: AgentController) {
     val customRoutines by RoutineManager.routinesFlow.collectAsStateWithLifecycle()
     val vaultDocuments by MainActivity.vaultDocumentsFlow.collectAsStateWithLifecycle()
     val vaultStatus by MainActivity.vaultStatusFlow.collectAsStateWithLifecycle()
-    val selectedOfflineModel by OfflineLlmManager.selectedChoiceFlow.collectAsStateWithLifecycle()
-    val loadedOfflineModel by OfflineLlmManager.loadedChoiceFlow.collectAsStateWithLifecycle()
-    val offlineUseGpu by OfflineLlmManager.useGpuFlow.collectAsStateWithLifecycle()
-    val downloadingOfflineModel by OfflineLlmManager.downloadingChoiceFlow.collectAsStateWithLifecycle()
-    val offlineDownloadProgress by OfflineLlmManager.downloadProgressFlow.collectAsStateWithLifecycle()
-    val offlineStatus by OfflineLlmManager.statusMessageFlow.collectAsStateWithLifecycle()
 
     var memorySectionExpanded by remember { mutableStateOf(false) }
     var vaultSectionExpanded by remember { mutableStateOf(false) }
-    var offlineSectionExpanded by remember { mutableStateOf(false) }
-    var offlineModelRefreshTick by remember { mutableStateOf(0) }
-    var pendingImportModelChoice by remember { mutableStateOf<OfflineModelChoice?>(null) }
     var showSkillsList by remember { mutableStateOf(false) }
     var showAddRoutineDialog by remember { mutableStateOf(false) }
 
@@ -279,26 +269,12 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         }
     }
 
-    val offlineModelPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        val choice = pendingImportModelChoice
-        pendingImportModelChoice = null
-        if (uri != null && choice != null) {
-            scope.launch(Dispatchers.IO) {
-                OfflineLlmManager.importModelFromUri(context, choice, uri)
-                offlineModelRefreshTick++
-            }
-        }
-    }
-
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             SkillCache.loadSkills(context)
             PersonalMemory.loadAll(context)
             RoutineManager.loadRoutines(context)
             SafetyGuard.init(context)
-            OfflineLlmManager.init(context)
             DocumentVault.init(context)
             MainActivity.updateVaultState(DocumentVault.listDocuments(context))
         }
@@ -852,27 +828,81 @@ private fun VoiceAgentScreen(agentController: AgentController) {
             modifier = Modifier.fillMaxWidth()
         )
 
-        OutlinedTextField(
-            value = apiKey,
-            onValueChange = { updated ->
-                apiKey = updated
-                prefs.edit().putString(KEY_API_KEY, updated.trim()).apply()
-            },
-            label = { Text("Gemini API Key") },
-            placeholder = { Text("Paste Google AI Studio key") },
-            singleLine = true,
-            visualTransformation = if (showApiKey) {
-                VisualTransformation.None
-            } else {
-                PasswordVisualTransformation()
-            },
-            trailingIcon = {
-                TextButton(onClick = { showApiKey = !showApiKey }) {
-                    Text(text = if (showApiKey) "Hide" else "Show")
-                }
-            },
+        Surface(
+            shape = MaterialTheme.shapes.small,
+            tonalElevation = 1.dp,
             modifier = Modifier.fillMaxWidth()
-        )
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Gemini API Keys (${geminiKeys.size} configured)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = newGeminiKeyInput,
+                        onValueChange = { newGeminiKeyInput = it },
+                        label = { Text("Add Gemini API Key(s)") },
+                        placeholder = { Text("Paste key(s), newline or comma-separated") },
+                        maxLines = 3,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = {
+                            val parsed = GeminiClient.parseApiKeys(newGeminiKeyInput)
+                            if (parsed.isNotEmpty()) {
+                                val updated = (geminiKeys + parsed).distinct()
+                                geminiKeys = updated
+                                GeminiClient.saveConfiguredKeys(context, updated)
+                                newGeminiKeyInput = ""
+                            }
+                        }
+                    ) {
+                        Text("Add Key")
+                    }
+                }
+                if (geminiKeys.isEmpty()) {
+                    Text(
+                        text = "No Gemini keys saved. Add one or more keys for automatic 429 rotation.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    geminiKeys.forEachIndexed { index, key ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Key #${index + 1}: ${GeminiClient.maskApiKey(key)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            TextButton(
+                                onClick = {
+                                    val updated = geminiKeys.filterIndexed { i, _ -> i != index }
+                                    geminiKeys = updated
+                                    GeminiClient.saveConfiguredKeys(context, updated)
+                                }
+                            ) {
+                                Text("Delete")
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         OutlinedTextField(
             value = commandText,
@@ -1042,47 +1072,6 @@ private fun VoiceAgentScreen(agentController: AgentController) {
                     documents = vaultDocuments,
                     status = "Privacy guardrails saved."
                 )
-            }
-        )
-
-        OfflineAiParserSection(
-            expanded = offlineSectionExpanded,
-            onToggleExpanded = { offlineSectionExpanded = !offlineSectionExpanded },
-            selectedChoice = selectedOfflineModel,
-            loadedChoice = loadedOfflineModel,
-            useGpu = offlineUseGpu,
-            downloadingChoice = downloadingOfflineModel,
-            downloadProgress = offlineDownloadProgress,
-            statusMessage = offlineStatus,
-            refreshTick = offlineModelRefreshTick,
-            onSelectChoice = { choice ->
-                scope.launch {
-                    OfflineLlmManager.setSelectedChoice(context, choice)
-                }
-            },
-            onToggleGpu = { enabled ->
-                scope.launch {
-                    OfflineLlmManager.setGpuEnabled(context, enabled)
-                }
-            },
-            onDownloadModel = { choice ->
-                scope.launch {
-                    OfflineLlmManager.downloadModel(context, choice)
-                    offlineModelRefreshTick++
-                }
-            },
-            onCancelDownload = {
-                OfflineLlmManager.cancelDownload()
-            },
-            onImportModel = { choice ->
-                pendingImportModelChoice = choice
-                offlineModelPickerLauncher.launch(arrayOf("*/*"))
-            },
-            onDeleteModel = { choice ->
-                scope.launch {
-                    OfflineLlmManager.deleteModel(context, choice)
-                    offlineModelRefreshTick++
-                }
             }
         )
 
@@ -1450,209 +1439,6 @@ private fun DocumentVaultAndPrivacySection(
 }
 
 @Composable
-private fun OfflineAiParserSection(
-    expanded: Boolean,
-    onToggleExpanded: () -> Unit,
-    selectedChoice: OfflineModelChoice,
-    loadedChoice: OfflineModelChoice,
-    useGpu: Boolean,
-    downloadingChoice: OfflineModelChoice?,
-    downloadProgress: Int,
-    statusMessage: String,
-    refreshTick: Int,
-    onSelectChoice: (OfflineModelChoice) -> Unit,
-    onToggleGpu: (Boolean) -> Unit,
-    onDownloadModel: (OfflineModelChoice) -> Unit,
-    onCancelDownload: () -> Unit,
-    onImportModel: (OfflineModelChoice) -> Unit,
-    onDeleteModel: (OfflineModelChoice) -> Unit
-) {
-    val context = LocalContext.current
-
-    Surface(
-        shape = MaterialTheme.shapes.small,
-        tonalElevation = 1.dp,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Offline AI Parser (LiteRT-LM)",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = selectedChoice.displayName,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                TextButton(onClick = onToggleExpanded) {
-                    Text(if (expanded) "Hide" else "Configure")
-                }
-            }
-
-            if (expanded) {
-                OfflineModelChoice.entries.forEach { choice ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        RadioButton(
-                            selected = selectedChoice == choice,
-                            onClick = { onSelectChoice(choice) }
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = choice.displayName,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium
-                            )
-                            if (choice == OfflineModelChoice.NONE) {
-                                Text(
-                                    text = "Default — neither model loaded (0 MB RAM).",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                }
-
-                HorizontalDivider()
-
-                listOf(OfflineModelChoice.QWEN_0_6B, OfflineModelChoice.GEMMA_4_E2B).forEach { choice ->
-                    val isDownloaded = remember(choice, refreshTick, downloadingChoice) {
-                        OfflineLlmManager.isModelDownloaded(context, choice)
-                    }
-                    val isLoaded = loadedChoice == choice
-                    val isDownloading = downloadingChoice == choice
-                    val statusLabel = when {
-                        isLoaded -> "Loaded in RAM"
-                        isDownloaded -> "Downloaded (${choice.approximateSizeLabel})"
-                        else -> "Not downloaded"
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = choice.displayName,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = "Status: $statusLabel",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (isLoaded || isDownloaded) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    }
-                                )
-                            }
-                        }
-
-                        if (isDownloading) {
-                            LinearProgressIndicator(
-                                progress = { downloadProgress / 100f },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Downloading: $downloadProgress%",
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                                TextButton(onClick = onCancelDownload) {
-                                    Text("Cancel")
-                                }
-                            }
-                        } else {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = { onDownloadModel(choice) },
-                                    enabled = downloadingChoice == null,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text(if (isDownloaded) "Re-download" else "Download")
-                                }
-                                OutlinedButton(
-                                    onClick = { onImportModel(choice) },
-                                    enabled = downloadingChoice == null,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Import .litertlm")
-                                }
-                                if (isDownloaded) {
-                                    TextButton(onClick = { onDeleteModel(choice) }) {
-                                        Text("Delete")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                HorizontalDivider()
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Use GPU Acceleration (Experimental)",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = "Defaults to CPU for maximum compatibility; falls back to CPU on GPU errors.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = useGpu,
-                        onCheckedChange = onToggleGpu
-                    )
-                }
-
-                if (statusMessage.isNotBlank()) {
-                    Text(
-                        text = statusMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun AddRoutineDialog(
     onDismiss: () -> Unit,
     onSave: (trigger: String, commands: List<String>) -> Unit
@@ -1842,6 +1628,30 @@ private fun isAccessibilityServiceEnabled(context: Context): Boolean {
     } catch (e: Exception) {
         Log.e(TAG, "Failed to check Accessibility Service status", e)
         false
+    }
+}
+
+private fun cleanupLeftoverOfflineModels(context: Context) {
+    val dirs = listOfNotNull(
+        java.io.File(context.filesDir, "models"),
+        context.getExternalFilesDir("models")
+    )
+    var freedBytes = 0L
+    for (dir in dirs) {
+        if (!dir.exists() || !dir.isDirectory) continue
+        val files = dir.listFiles() ?: continue
+        for (file in files) {
+            if (file.isFile && (file.name.endsWith(".litertlm") || file.name.endsWith(".tmp"))) {
+                val len = file.length()
+                if (file.delete()) {
+                    freedBytes += len
+                }
+            }
+        }
+    }
+    if (freedBytes > 0L) {
+        val freedMb = freedBytes / (1024.0 * 1024.0)
+        FileLogger.i(TAG, String.format(java.util.Locale.US, "Cleaned leftover offline models: freed %.1f MB", freedMb))
     }
 }
 

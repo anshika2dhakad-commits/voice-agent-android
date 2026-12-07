@@ -625,15 +625,7 @@ class FloatingOverlayService : Service() {
     }
 
     private fun loadSavedApiKey(): String {
-        return try {
-            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(KEY_API_KEY, "")
-                .orEmpty()
-                .trim()
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to load Gemini API key", e)
-            ""
-        }
+        return com.voiceagent.app.brain.GeminiClient.getConfiguredKeys(this).joinToString("\n")
     }
 
     private fun loadSavedGroqApiKey(): String {
