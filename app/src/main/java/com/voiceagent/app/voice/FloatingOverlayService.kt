@@ -375,6 +375,13 @@ class FloatingOverlayService : Service() {
         }
 
         serviceScope.launch {
+            _temporarilyHidden.collect { hidden ->
+                if (!isServiceActive) return@collect
+                overlayRoot?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+            }
+        }
+
+        serviceScope.launch {
             LocalCommandRouter.isContinuousScrollingFlow.collect { isScrolling ->
                 if (!isServiceActive) return@collect
                 if (isScrolling && isWakeWordEnabled()) {
@@ -758,6 +765,12 @@ class FloatingOverlayService : Service() {
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        private val _temporarilyHidden = MutableStateFlow(false)
+
+        fun setTemporarilyHidden(hidden: Boolean) {
+            _temporarilyHidden.value = hidden
+        }
 
         fun start(context: Context) {
             try {

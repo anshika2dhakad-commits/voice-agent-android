@@ -453,6 +453,14 @@ class LocalCommandRouter {
             }
         }
 
+        if (isStandaloneScreenshotCommand(lower)) {
+            return if (service.executeAction { takeScreenshot() }) {
+                RouteResult.Handled("Took screenshot.")
+            } else {
+                RouteResult.NotHandled
+            }
+        }
+
         return when (lower) {
             "recent apps", "recents", "open recent apps", "show recent apps" ->
                 if (service.executeAction { openRecents() }) RouteResult.Handled("Opened recent apps.") else RouteResult.NotHandled
@@ -460,8 +468,6 @@ class LocalCommandRouter {
                 if (service.executeAction { openNotifications() }) RouteResult.Handled("Opened notifications.") else RouteResult.NotHandled
             "quick settings", "open quick settings", "show quick settings" ->
                 if (service.executeAction { openQuickSettings() }) RouteResult.Handled("Opened quick settings.") else RouteResult.NotHandled
-            "take screenshot", "take a screenshot", "screenshot" ->
-                if (service.executeAction { takeScreenshot() }) RouteResult.Handled("Took screenshot.") else RouteResult.NotHandled
             "lock screen", "lock the screen", "lock phone", "lock the phone" ->
                 if (service.executeAction { lockScreen() }) RouteResult.Handled("Locked screen.") else RouteResult.NotHandled
             else -> null
@@ -1606,6 +1612,32 @@ class LocalCommandRouter {
             val count = parseScrollCount(match.groupValues[2]) ?: return null
             return direction to count
         }
+
+        /**
+         * Returns true ONLY for standalone screenshot commands (never compound share/send phrases).
+         */
+        fun isStandaloneScreenshotCommand(rawCommand: String): Boolean {
+            val lower = normalizeCommandText(rawCommand)
+                .lowercase()
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (lower.isEmpty()) return false
+            if (SCREENSHOT_COMPOUND_SHARE_REGEX.containsMatchIn(lower)) {
+                return false
+            }
+            return lower in STANDALONE_SCREENSHOT_PHRASES
+        }
+
+        private val STANDALONE_SCREENSHOT_PHRASES = setOf(
+            "take screenshot",
+            "take a screenshot",
+            "screenshot",
+            "capture screenshot"
+        )
+        private val SCREENSHOT_COMPOUND_SHARE_REGEX = Regex(
+            "(?:\\bshare\\b|\\bsend\\b|\\bto\\s+|\\bbhej\\b|\\bbhejo\\b)",
+            RegexOption.IGNORE_CASE
+        )
 
         /**
          * Parses `"scroll (up|down) continuously"` and `"keep scrolling (up|down)"`.

@@ -270,9 +270,8 @@ object SafetyGuard {
         }
 
         if ("send" in labelVerbs) {
-            val authorizedSend = SEND_AUTH_TOKENS.any { token ->
-                normalizedCmd.contains(token) || Regex("\\bsend\\b").containsMatchIn(normalizedCmd)
-            }
+            val authorizedSend = Regex("\\b(?:send|share)\\b").containsMatchIn(normalizedCmd) ||
+                SEND_AUTH_TOKENS.any { token -> normalizedCmd.contains(token) }
             if (authorizedSend) return true
         }
 
@@ -313,6 +312,8 @@ object SafetyGuard {
         "tap send",
         "click on send",
         "tap on send",
+        "share it",
+        "share ",
         "message "
     )
 

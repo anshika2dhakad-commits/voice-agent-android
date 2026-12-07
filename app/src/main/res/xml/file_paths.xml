@@ -3,4 +3,7 @@
     <files-path
         name="debug_logs"
         path="." />
+    <cache-path
+        name="shared_screenshots"
+        path="shared_screenshots/" />
 </paths>

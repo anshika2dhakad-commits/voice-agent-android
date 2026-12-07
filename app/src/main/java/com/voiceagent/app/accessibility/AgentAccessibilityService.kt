@@ -1,13 +1,24 @@
 package com.voiceagent.app.accessibility
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ContentUris
+import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.util.Log
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import androidx.annotation.RequiresApi
+import androidx.core.content.FileProvider
 import com.voiceagent.app.safety.SafetyGuard
+import com.voiceagent.app.voice.AssistantBarOverlay
+import com.voiceagent.app.voice.FloatingOverlayService
 import com.voiceagent.app.voice.NumberOverlayManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -17,8 +28,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
 
 /**
  * Core Android AccessibilityService providing 0ms pre-parsed UI snapshots and UI action execution.
@@ -211,7 +227,7 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Dispatches a UI action via [ActionExecutor] inside a safe wrapper.
+     * Executes [block] via [ActionExecutor] inside a safe wrapper.
      */
     fun executeAction(block: ActionExecutor.() -> Boolean): Boolean {
         return try {
@@ -219,6 +235,155 @@ class AgentAccessibilityService : AccessibilityService() {
         } catch (e: Exception) {
             Log.e(TAG, "executeAction failed", e)
             false
+        }
+    }
+
+    /**
+     * Captures the current screen cleanly (excluding banking/UPI screens and hiding assistant overlays)
+     * and returns a FileProvider or MediaStore [Uri] ready for `Intent.ACTION_SEND`, or `null` on failure.
+     */
+    suspend fun captureScreenshotUri(context: Context): Uri? {
+        if (isBlockedScreen()) {
+            Log.w(TAG, "captureScreenshotUri refused on blocked banking/password screen")
+            return null
+        }
+
+        val appCtx = context.applicationContext
+        AssistantBarOverlay.setTemporarilyHidden(true)
+        FloatingOverlayService.setTemporarilyHidden(true)
+        try {
+            delay(OVERLAY_HIDE_SETTLE_MS)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val api30Uri = captureViaTakeScreenshotApi30(appCtx)
+                if (api30Uri != null) {
+                    return api30Uri
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val triggered = try {
+                    performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+                } catch (e: Exception) {
+                    Log.e(TAG, "GLOBAL_ACTION_TAKE_SCREENSHOT failed", e)
+                    false
+                }
+                if (triggered) {
+                    delay(GLOBAL_SCREENSHOT_SETTLE_MS)
+                    return withContext(Dispatchers.IO) {
+                        queryRecentMediaStoreScreenshot(appCtx)
+                    }
+                }
+            }
+            return null
+        } finally {
+            FloatingOverlayService.setTemporarilyHidden(false)
+            AssistantBarOverlay.setTemporarilyHidden(false)
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private suspend fun captureViaTakeScreenshotApi30(context: Context): Uri? {
+        val result = suspendCancellableCoroutine<ScreenshotResult?> { cont ->
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            if (cont.isActive) cont.resume(screenshot)
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            Log.w(TAG, "takeScreenshot failed with errorCode=$errorCode")
+                            if (cont.isActive) cont.resume(null)
+                        }
+                    }
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "takeScreenshot threw exception", e)
+                if (cont.isActive) cont.resume(null)
+            }
+        } ?: return null
+
+        return withContext(Dispatchers.IO) {
+            val buffer = result.hardwareBuffer
+            var hardwareBitmap: Bitmap? = null
+            var softwareBitmap: Bitmap? = null
+            try {
+                hardwareBitmap = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
+                    ?: return@withContext null
+                softwareBitmap = hardwareBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                    ?: return@withContext null
+
+                val dir = File(context.cacheDir, SHARED_SCREENSHOTS_DIR)
+                if (!dir.exists()) {
+                    dir.mkdirs()
+                }
+                cleanupOldScreenshots(dir)
+                val outFile = File(dir, "screenshot_${System.currentTimeMillis()}.png")
+                FileOutputStream(outFile).use { out ->
+                    softwareBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    out.flush()
+                }
+                FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    outFile
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed saving Accessibility screenshot bitmap", e)
+                null
+            } finally {
+                try {
+                    buffer.close()
+                } catch (_: Exception) {
+                }
+                hardwareBitmap?.recycle()
+                softwareBitmap?.recycle()
+            }
+        }
+    }
+
+    private fun cleanupOldScreenshots(dir: File) {
+        val cutoffMs = System.currentTimeMillis() - SCREENSHOT_RETENTION_MS
+        val files = dir.listFiles() ?: return
+        for (file in files) {
+            if (file.isFile && file.lastModified() < cutoffMs) {
+                file.delete()
+            }
+        }
+    }
+
+    private fun queryRecentMediaStoreScreenshot(context: Context): Uri? {
+        val minEpochSec = (System.currentTimeMillis() - RECENT_MEDIASTORE_WINDOW_MS) / 1000L
+        val projection = arrayOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DATE_ADDED
+        )
+        val selection = "${MediaStore.Images.Media.DATE_ADDED} >= ?"
+        val selectionArgs = arrayOf(minEpochSec.toString())
+        val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+
+        return try {
+            context.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                sortOrder
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(MediaStore.Images.Media._ID)
+                if (idIdx >= 0 && cursor.moveToFirst()) {
+                    val id = cursor.getLong(idIdx)
+                    ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                } else {
+                    null
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed querying MediaStore for recent screenshot", e)
+            null
         }
     }
 
@@ -272,6 +437,11 @@ class AgentAccessibilityService : AccessibilityService() {
         private const val TAG = "VoiceAgent"
         private const val CACHE_DEBOUNCE_MS = 120L
         private const val CACHE_FRESH_TTL_MS = 500L
+        private const val OVERLAY_HIDE_SETTLE_MS = 150L
+        private const val GLOBAL_SCREENSHOT_SETTLE_MS = 1200L
+        private const val RECENT_MEDIASTORE_WINDOW_MS = 5000L
+        private const val SCREENSHOT_RETENTION_MS = 10 * 60_000L
+        private const val SHARED_SCREENSHOTS_DIR = "shared_screenshots"
 
         @Volatile
         var instance: AgentAccessibilityService? = null

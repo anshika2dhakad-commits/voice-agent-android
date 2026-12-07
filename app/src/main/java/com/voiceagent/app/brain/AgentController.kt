@@ -464,6 +464,18 @@ class AgentController(
         originalGoalForLearning = resolvedGoal
         currentGoal = resolvedGoal
 
+        val screenshotShareReq = TaskDecomposer.parseScreenshotAndShareCommand(resolvedGoal)
+        if (screenshotShareReq != null) {
+            handleScreenshotAndShareAtomic(
+                apiKey = apiKey,
+                rawGoal = rawGoal,
+                resolvedGoal = resolvedGoal,
+                request = screenshotShareReq,
+                service = service
+            )
+            return
+        }
+
         val skillMatch = try {
             SkillCache.findMatch(service, resolvedGoal)
         } catch (e: Exception) {
@@ -536,6 +548,80 @@ class AgentController(
                 }
                 runLoop(apiKey = apiKey, goal = resolvedGoal)
             }
+        }
+    }
+
+    private suspend fun CoroutineScope.handleScreenshotAndShareAtomic(
+        apiKey: String,
+        rawGoal: String,
+        resolvedGoal: String,
+        request: ScreenshotShareRequest,
+        service: AgentAccessibilityService
+    ) {
+        updateStatus(
+            status = "Capturing screenshot & sharing to ${request.contact}...",
+            short = "Sharing screenshot..."
+        )
+        val result = AtomicSkills.takeScreenshotAndShare(
+            context = service,
+            contactName = request.contact,
+            appName = request.appName,
+            originalCommand = resolvedGoal
+        )
+        if (!isActive) return
+
+        if (result.success) {
+            finishHandledGoal(
+                rawGoal = rawGoal,
+                message = result.message,
+                context = service,
+                stepLabel = "Step 0 [atomic:screenshot_share]"
+            )
+            return
+        }
+
+        val sendNodeId = result.pendingSendNodeId
+        if (sendNodeId != null) {
+            val question = result.message
+            pendingSensitiveAction = PendingSensitiveAction(
+                step = 1,
+                goal = resolvedGoal,
+                modelUsed = "atomic",
+                action = AgentAction.Click(sendNodeId, "Send", "Send screenshot to ${request.contact}"),
+                label = "Send",
+                stepHistorySnapshot = stepHistory.toList()
+            )
+            lastAskedQuestion = question
+            appendLog("Step 1/$MAX_STEPS [safety]: Sensitive action 'Send' — asking confirmation.")
+            _uiState.update {
+                it.copy(
+                    isRunning = false,
+                    awaitingUserReply = true,
+                    pendingQuestion = question,
+                    statusText = "Confirm: $question",
+                    shortStatus = question
+                )
+            }
+            _events.tryEmit(AgentEvent.AskUser(question))
+            return
+        }
+
+        if (result.needsMiniLoop) {
+            appendLog("AtomicSkills [screenshot_share]: handing off to 3-step focused mini-loop.")
+            if (!hasAnyApiKey()) {
+                finishWithError("Need Groq/Gemini key to finish sharing: ${result.message}")
+                return
+            }
+            val goalForLoop = result.miniLoopGoal.ifBlank { resolvedGoal }
+            currentGoal = goalForLoop
+            runLoop(apiKey = apiKey, goal = goalForLoop, maxStepsOverride = 3)
+            return
+        }
+
+        if (result.message.contains("privacy", ignoreCase = true)) {
+            stopForSafetyNotice(PRIVACY_PAUSE_MESSAGE, "Paused for privacy")
+        } else {
+            finishWithError(result.message)
         }
     }
 
@@ -800,7 +886,8 @@ class AgentController(
     private suspend fun CoroutineScope.runLoop(
         apiKey: String,
         goal: String,
-        startStep: Int? = null
+        startStep: Int? = null,
+        maxStepsOverride: Int = MAX_STEPS
     ) {
         if (startStep != null && stepsExecutedInTask < startStep - 1) {
             stepsExecutedInTask = startStep - 1
@@ -809,7 +896,7 @@ class AgentController(
         var sameScreenCount = 0
 
         try {
-            while (isActive && stepsExecutedInTask < MAX_STEPS) {
+            while (isActive && stepsExecutedInTask < maxStepsOverride) {
                 val service = AgentAccessibilityService.instance
                 if (service == null) {
                     finishWithError("Accessibility Service disconnected.")

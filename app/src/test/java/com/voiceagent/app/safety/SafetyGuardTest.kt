@@ -126,4 +126,22 @@ class SafetyGuardTest {
         assertFalse(redacted.contains("gsk_1234567890"))
         assertTrue(redacted.contains("[REDACTED]"))
     }
+
+    @Test
+    fun shouldConfirmAction_allowsShareSendInBalancedModeAndConfirmsInStrictMode() {
+        assertFalse(
+            SafetyGuard.shouldConfirmAction(
+                "Send",
+                "take screenshot and share it to Anshika",
+                GuardrailMode.BALANCED
+            )
+        )
+        assertTrue(
+            SafetyGuard.shouldConfirmAction(
+                "Send",
+                "take screenshot and share it to Anshika",
+                GuardrailMode.STRICT
+            )
+        )
+    }
 }

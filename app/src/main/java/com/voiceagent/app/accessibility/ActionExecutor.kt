@@ -177,6 +177,56 @@ class ActionExecutor(
     }
 
     /**
+     * Resolves an installed launchable package name for [appName], or null if not installed.
+     */
+    fun findPackageNameForApp(appName: String): String? {
+        val clean = appName.trim().lowercase()
+        if (clean.isEmpty()) return null
+        KNOWN_APP_PACKAGE_HINTS[clean]?.let { hintedPkg ->
+            val launchIntent = try {
+                service.packageManager.getLaunchIntentForPackage(hintedPkg)
+            } catch (_: Exception) {
+                null
+            }
+            if (launchIntent != null) return hintedPkg
+        }
+        return try {
+            val pm = service.packageManager
+            val apps = queryLauncherApps(pm)
+            findBestPackageMatch(pm, apps, clean)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed resolving package name for '$appName'", e)
+            null
+        }
+    }
+
+    /**
+     * Finds and taps a verified node matching [targetLabel] cleanly (deprioritizing profile avatars
+     * and enforcing whole-word matching when [exactWord] is true).
+     */
+    fun findAndTapVerified(
+        targetLabel: String,
+        exactWord: Boolean = true,
+        actionReason: String? = null
+    ): Boolean {
+        val query = targetLabel.trim()
+        if (query.isEmpty()) return false
+        val root = service.getActiveRootSafe() ?: return false
+        val node = if (exactWord) {
+            findFreshMatchForLabel(query, allowAvatarFallback = true)
+        } else {
+            val fallbackId = findNodeIdByLabel(query) ?: return false
+            return clickById(fallbackId, query, actionReason)
+        } ?: return false
+        return try {
+            performClickOrCoordinateTap(node, id = 0)
+        } catch (e: Exception) {
+            Log.e(TAG, "findAndTapVerified('$targetLabel') failed", e)
+            false
+        }
+    }
+
+    /**
      * Refreshes the active UI tree and finds a node ID matching [targetLabel] by text or desc.
      */
     fun findNodeIdByLabel(targetLabel: String): Int? {
@@ -1133,6 +1183,13 @@ class ActionExecutor(
         private val SHARE_OR_SEND_REASON_REGEX = Regex(
             "\\b(?:share|send)\\b",
             RegexOption.IGNORE_CASE
+        )
+        private val KNOWN_APP_PACKAGE_HINTS = mapOf(
+            "whatsapp" to "com.whatsapp",
+            "telegram" to "org.telegram.messenger",
+            "gmail" to "com.google.android.gm",
+            "messages" to "com.google.android.apps.messaging",
+            "instagram" to "com.instagram.android"
         )
 
         /**

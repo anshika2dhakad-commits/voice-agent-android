@@ -224,6 +224,15 @@ object AssistantBarOverlay {
     }
 
     /**
+     * Temporarily hides the overlay view visibility without detaching it (e.g. during screenshot capture).
+     */
+    fun setTemporarilyHidden(hidden: Boolean) {
+        mainHandler.post {
+            rootContainer?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+        }
+    }
+
+    /**
      * Immediately hides and detaches the overlay bar.
      */
     fun hideImmediate() {

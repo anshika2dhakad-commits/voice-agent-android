@@ -310,4 +310,10 @@ class LocalCommandRouterTest {
         assertEquals("Anshu", onSpeaker?.target)
         assertTrue(onSpeaker?.enableSpeaker == true)
     }
+
+    @Test
+    fun isStandaloneScreenshotCommand_allowsPureScreenshotAndRejectsCompoundShare() {
+        assertTrue(LocalCommandRouter.isStandaloneScreenshotCommand("take a screenshot"))
+        assertFalse(LocalCommandRouter.isStandaloneScreenshotCommand("take screenshot and share it to Anshika"))
+    }
 }
