@@ -316,4 +316,18 @@ class LocalCommandRouterTest {
         assertTrue(LocalCommandRouter.isStandaloneScreenshotCommand("take a screenshot"))
         assertFalse(LocalCommandRouter.isStandaloneScreenshotCommand("take screenshot and share it to Anshika"))
     }
+
+    @Test
+    fun zoomInOutAndMultiSwipe_routeLocallyAcrossSpaceAndCountVariants() {
+        assertEquals(
+            LocalOverlayOrGestureAction.ZoomIn,
+            LocalCommandRouter.parseOverlayOrGestureCommand("ZoomIn")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.ZoomOut,
+            LocalCommandRouter.parseOverlayOrGestureCommand("ZoomOut")
+        )
+        assertEquals("left" to 2, LocalCommandRouter.parseMultiSwipeCommand("swipe left two times"))
+        assertEquals("right" to 3, LocalCommandRouter.parseMultiSwipeCommand("3 times right swipe karo"))
+    }
 }

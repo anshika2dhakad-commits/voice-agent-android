@@ -211,7 +211,12 @@ object AtomicSkills {
             inputId = service.actionExecutor.findInputNodeIdByLabel("Search") ?: return false
         }
 
-        val typed = service.executeAction { typeText(inputId, contactName) }
+        val typed = try {
+            service.actionExecutor.typeTextWithRecovery(inputId, contactName)
+        } catch (e: Exception) {
+            Log.e(TAG, "AtomicSkills typeTextWithRecovery failed", e)
+            false
+        }
         if (!typed) return false
         delay(SEARCH_RESULTS_SETTLE_MS)
         service.invalidateUiCache()

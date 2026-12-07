@@ -1230,6 +1230,14 @@ class LocalCommandRouter {
             }
         }
 
+        parseMultiSwipeCommand(lower)?.let { (direction, count) ->
+            return executeRepeatedSwipe(
+                direction = direction,
+                count = count,
+                service = service
+            )
+        }
+
         if (lower in SWIPE_LEFT_PHRASES) {
             return if (service.executeAction { swipeHorizontal("left") }) {
                 service.invalidateUiCache()
@@ -1306,6 +1314,28 @@ class LocalCommandRouter {
         }
 
         return null
+    }
+
+    private suspend fun executeRepeatedSwipe(
+        direction: String,
+        count: Int,
+        service: AgentAccessibilityService
+    ): RouteResult {
+        var anySucceeded = false
+        for (i in 1..count) {
+            if (service.executeAction { swipeHorizontal(direction) }) {
+                anySucceeded = true
+            }
+            if (i < count) {
+                delay(MULTI_SWIPE_DELAY_MS)
+            }
+        }
+        return if (anySucceeded) {
+            service.invalidateUiCache()
+            RouteResult.Handled("Swiped $direction $count times.")
+        } else {
+            RouteResult.NotHandled
+        }
     }
 
     private suspend fun executeRepeatedScroll(
@@ -1526,6 +1556,7 @@ class LocalCommandRouter {
         private const val APP_LAUNCH_SETTLE_MS = 1200L
         private const val ROUTINE_STEP_DELAY_MS = 250L
         private const val MULTI_SCROLL_DELAY_MS = 400L
+        private const val MULTI_SWIPE_DELAY_MS = 350L
         private const val CONTINUOUS_SCROLL_DELAY_MS = 900L
         private const val CONTINUOUS_SCROLL_MAX_STEPS = 15
         private const val SPEAKER_ACTIVATION_DELAY_MS = 1500L
@@ -1722,7 +1753,44 @@ class LocalCommandRouter {
         }
 
         /**
-         * Parses shorthand multi-scroll (`"(scroll )?(up|down) <N> times"`, Hinglish/Hindi `"niche teen baar scroll karo"`) and top-scroll aliases.
+         * Parses direction-first and count-first multi-swipe commands across English and Hinglish:
+         * e.g., `"swipe left two times"`, `"2 bar right swipe karo"`.
+         */
+        fun parseMultiSwipeCommand(rawCommand: String): Pair<String, Int>? {
+            val lower = normalizeCommandText(rawCommand)
+                .lowercase()
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (lower.isEmpty()) return null
+
+            MULTI_SWIPE_DIR_FIRST_REGEX.matchEntire(lower)?.let { match ->
+                val direction = match.groupValues[1].lowercase()
+                val count = MultilingualNormalizer.parseCardinalNumber(match.groupValues[2])
+                    ?.takeIf { it in 1..10 }
+                    ?: return null
+                return direction to count
+            }
+            (MULTI_SWIPE_COUNT_FIRST_REGEX.matchEntire(lower)
+                ?: MULTI_SWIPE_COUNT_SWIPE_DIR_REGEX.matchEntire(lower))?.let { match ->
+                val count = MultilingualNormalizer.parseCardinalNumber(match.groupValues[1])
+                    ?.takeIf { it in 1..10 }
+                    ?: return null
+                val direction = match.groupValues[2].lowercase()
+                return direction to count
+            }
+            return null
+        }
+
+        private fun parseScrollDirectionToken(rawDir: String): String {
+            return when (rawDir.trim().lowercase(Locale.ROOT)) {
+                "up", "upar", "ऊपर" -> "up"
+                else -> "down"
+            }
+        }
+
+        /**
+         * Parses shorthand multi-scroll (English, direction-first Hinglish/Hindi, count-first
+         * `"teen bar niche scroll karo"`, `"do bar upar call karo"`) and top-scroll aliases.
          */
         fun parseScrollCommand(rawCommand: String): Pair<String, Int>? {
             val lower = normalizeCommandText(rawCommand)
@@ -1739,10 +1807,14 @@ class LocalCommandRouter {
                 val count = parseScrollCount(match.groupValues[2]) ?: return null
                 return direction to count
             }
-            MULTI_SCROLL_HINGLISH_REGEX.matchEntire(lower)?.let { match ->
-                val dirWord = match.groupValues[1].lowercase()
-                val direction = if (dirWord == "upar" || dirWord == "ऊपर") "up" else "down"
+            MULTI_SCROLL_HINGLISH_DIR_FIRST_REGEX.matchEntire(lower)?.let { match ->
+                val direction = parseScrollDirectionToken(match.groupValues[1])
                 val count = parseScrollCount(match.groupValues[2]) ?: return null
+                return direction to count
+            }
+            MULTI_SCROLL_HINGLISH_COUNT_FIRST_REGEX.matchEntire(lower)?.let { match ->
+                val count = parseScrollCount(match.groupValues[1]) ?: return null
+                val direction = parseScrollDirectionToken(match.groupValues[2])
                 return direction to count
             }
             return null
@@ -1796,6 +1868,7 @@ class LocalCommandRouter {
          * Parses calling commands (English, Hinglish, Hindi) and detects speakerphone & phone-app phrases.
          */
         fun parseCallCommand(rawCommand: String): ParsedCallCommand? {
+            if (parseScrollCommand(rawCommand) != null) return null
             var cleaned = normalizeCommandText(rawCommand)
                 .trimEnd('.', '?', '!', ',', '।')
                 .replace(Regex("\\s+"), " ")
@@ -1923,8 +1996,24 @@ class LocalCommandRouter {
             "^(?:scroll\\s+)?(up|down)\\s+(10|[2-9]|two|three|four|five|six|seven|eight|nine|ten)\\s+times?$",
             RegexOption.IGNORE_CASE
         )
-        private val MULTI_SCROLL_HINGLISH_REGEX = Regex(
-            "^(niche|neeche|upar|नीचे|ऊपर)\\s+(\\S+)\\s+(?:baar|bar|बार)(?:\\s+(?:scroll|स्क्रॉल)?\\s*(?:karo|करो)?)?$",
+        private val MULTI_SCROLL_HINGLISH_DIR_FIRST_REGEX = Regex(
+            "^(?:scroll\\s+)?(niche|neeche|upar|down|up|नीचे|ऊपर)\\s+(\\S+)\\s+(?:baar|bar|बार|times?)(?:\\s+(?:scroll|call|स्क्रॉल)?\\s*(?:karo|करो)?)?$",
+            RegexOption.IGNORE_CASE
+        )
+        private val MULTI_SCROLL_HINGLISH_COUNT_FIRST_REGEX = Regex(
+            "^(\\S+)\\s+(?:baar|bar|बार|times?)\\s+(niche|neeche|upar|down|up|नीचे|ऊपर)(?:\\s+(?:scroll|call|स्क्रॉल)?\\s*(?:karo|करो)?)?$",
+            RegexOption.IGNORE_CASE
+        )
+        private val MULTI_SWIPE_DIR_FIRST_REGEX = Regex(
+            "^(?:swipe\\s+)?(left|right)\\s+(?:swipe\\s+)?(\\S+)\\s+(?:times?|baar|bar|बार)(?:\\s+karo)?$",
+            RegexOption.IGNORE_CASE
+        )
+        private val MULTI_SWIPE_COUNT_FIRST_REGEX = Regex(
+            "^(\\S+)\\s+(?:times?|baar|bar|बार)\\s+(left|right)\\s+swipe(?:\\s+karo)?$",
+            RegexOption.IGNORE_CASE
+        )
+        private val MULTI_SWIPE_COUNT_SWIPE_DIR_REGEX = Regex(
+            "^(\\S+)\\s+(?:times?|baar|bar|बार)\\s+swipe\\s+(left|right)(?:\\s+karo)?$",
             RegexOption.IGNORE_CASE
         )
 
@@ -2040,7 +2129,7 @@ class LocalCommandRouter {
 
         private fun parseOverlayNumberToken(token: String): Int? {
             return when (token.trim().lowercase(Locale.ROOT)) {
-                "to", "too" -> 2
+                "to", "too", "super" -> 2
                 "for" -> 4
                 "won" -> 1
                 else -> MultilingualNormalizer.parseCardinalNumber(token)?.takeIf { it > 0 }
@@ -2212,10 +2301,10 @@ class LocalCommandRouter {
             "नंबर बंद करो"
         )
         private val ZOOM_IN_PHRASES = setOf(
-            "zoom in", "pinch out", "zoom in karo", "bada karo", "ज़ूम इन करो", "बड़ा करो"
+            "zoom in", "zoomin", "pinch out", "zoom in karo", "zoomin karo", "bada karo", "ज़ूम इन करो", "बड़ा करो"
         )
         private val ZOOM_OUT_PHRASES = setOf(
-            "zoom out", "pinch in", "zoom out karo", "chhota karo", "chota karo", "ज़ूम आउट करो", "छोटा करो"
+            "zoom out", "zoomout", "pinch in", "zoom out karo", "zoomout karo", "chhota karo", "chota karo", "ज़ूम आउट करो", "छोटा करो"
         )
 
         private val TAP_NUMBER_REGEX = Regex(

@@ -792,7 +792,12 @@ class AgentController(
                             handOffSkillToGemini(apiKey, resolvedGoal, "type($inputLabel)", index)
                             return
                         }
-                        val typed = activeService.executeAction { typeText(inputId, valueToType) }
+                        val typed = try {
+                            activeService.actionExecutor.typeTextWithRecovery(inputId, valueToType)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Skill typeTextWithRecovery failed", e)
+                            false
+                        }
                         if (!typed) {
                             handOffSkillToGemini(apiKey, resolvedGoal, "type($valueToType)", index)
                             return
@@ -1062,8 +1067,29 @@ class AgentController(
         }
     }
 
+    private fun resolveGroqKey(): String {
+        if (currentGroqApiKey.isNotEmpty()) {
+            return currentGroqApiKey
+        }
+        val fromPrefs = try {
+            AgentAccessibilityService.instance
+                ?.applicationContext
+                ?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                ?.getString(KEY_GROQ_API_KEY, "")
+                .orEmpty()
+                .trim()
+        } catch (_: Exception) {
+            ""
+        }
+        if (fromPrefs.isNotEmpty()) {
+            currentGroqApiKey = fromPrefs
+        }
+        return fromPrefs
+    }
+
     private fun hasAnyApiKey(): Boolean =
-        currentGroqApiKey.isNotEmpty() || currentApiKey.isNotEmpty()
+        resolveGroqKey().isNotEmpty() || currentApiKey.isNotEmpty() ||
+            AgentAccessibilityService.instance?.let { GeminiClient.getConfiguredKeys(it).isNotEmpty() } == true
 
     private fun readBrainMode(context: Context): String {
         return try {
@@ -1216,12 +1242,13 @@ class AgentController(
         val geminiKeys = GeminiClient.parseApiKeys(geminiApiKey).ifEmpty {
             AgentAccessibilityService.instance?.let { GeminiClient.getConfiguredKeys(it) }.orEmpty()
         }
+        val groqKey = resolveGroqKey()
         val errors = mutableListOf<String>()
 
         if (brainMode == BRAIN_MODE_ULTRA_FAST) {
-            if (currentGroqApiKey.isNotEmpty()) {
+            if (groqKey.isNotEmpty()) {
                 when (val groqResult = groqClient.generateAction(
-                    apiKey = currentGroqApiKey,
+                    apiKey = groqKey,
                     systemPrompt = systemPrompt,
                     userPrompt = userPrompt,
                     models = listOf(GroqClient.MODEL_FAST_20B, GroqClient.MODEL_ACCURATE_120B)
@@ -1254,7 +1281,16 @@ class AgentController(
                             providerLabel = "gemini/${geminiResult.modelUsed}, ${latencyMs}ms"
                         )
                     }
-                    is GeminiResult.Error -> errors.add("Gemini: ${geminiResult.message}")
+                    is GeminiResult.Error -> {
+                        errors.add("Gemini: ${geminiResult.message}")
+                        invokeGroqBackupAfterGeminiFailure(
+                            groqKey = groqKey,
+                            systemPrompt = systemPrompt,
+                            userPrompt = userPrompt,
+                            geminiError = geminiResult.message,
+                            errors = errors
+                        )?.let { return it }
+                    }
                 }
             }
 
@@ -1263,10 +1299,10 @@ class AgentController(
             )
         }
 
-        // Accurate (Default): 120B -> Gemini Flash-Lite (all keys) -> 20B
-        if (currentGroqApiKey.isNotEmpty()) {
+        // Accurate (Default): 120B -> Gemini Flash-Lite (all keys) -> Groq Backup (120B -> 20B)
+        if (groqKey.isNotEmpty()) {
             when (val groq120 = groqClient.generateAction(
-                apiKey = currentGroqApiKey,
+                apiKey = groqKey,
                 systemPrompt = systemPrompt,
                 userPrompt = userPrompt,
                 models = listOf(GroqClient.MODEL_ACCURATE_120B)
@@ -1279,7 +1315,7 @@ class AgentController(
                 }
                 is GroqResult.Failure -> {
                     errors.add("Groq 120B: ${groq120.message}")
-                    Log.w(TAG, "Groq 120B failed (${groq120.message}); trying Gemini before 20B.")
+                    Log.w(TAG, "Groq 120B failed (${groq120.message}); trying Gemini before Groq backup.")
                 }
             }
         }
@@ -1301,41 +1337,75 @@ class AgentController(
                 }
                 is GeminiResult.Error -> {
                     errors.add("Gemini: ${geminiResult.message}")
-                    FileLogger.w(
-                        TAG,
-                        "Gemini fallback failed (${geminiResult.message}); invoking Groq backup (${GroqClient.MODEL_FAST_20B})."
-                    )
+                    invokeGroqBackupAfterGeminiFailure(
+                        groqKey = groqKey,
+                        systemPrompt = systemPrompt,
+                        userPrompt = userPrompt,
+                        geminiError = geminiResult.message,
+                        errors = errors
+                    )?.let { return it }
                 }
             }
-        }
-
-        if (currentGroqApiKey.isNotEmpty()) {
-            when (val groq20 = groqClient.generateAction(
-                apiKey = currentGroqApiKey,
+        } else if (groqKey.isNotEmpty()) {
+            invokeGroqBackupAfterGeminiFailure(
+                groqKey = groqKey,
                 systemPrompt = systemPrompt,
                 userPrompt = userPrompt,
-                models = listOf(GroqClient.MODEL_FAST_20B)
-            )) {
-                is GroqResult.Success -> {
-                    FileLogger.i(
-                        TAG,
-                        "Groq backup (${groq20.modelUsed}) succeeded in ${groq20.latencyMs}ms"
-                    )
-                    return BrainTurnResult.Success(
-                        rawJson = groq20.rawJson,
-                        providerLabel = "groq/${groq20.modelUsed}, ${groq20.latencyMs}ms"
-                    )
-                }
-                is GroqResult.Failure -> {
-                    FileLogger.w(TAG, "Groq backup failed: ${groq20.message}")
-                    errors.add("Groq 20B: ${groq20.message}")
-                }
-            }
+                geminiError = "No Gemini keys configured",
+                errors = errors
+            )?.let { return it }
         }
 
         return BrainTurnResult.Error(
             errors.joinToString(" | ").ifBlank { "No Groq or Gemini API key configured." }
         )
+    }
+
+    private suspend fun invokeGroqBackupAfterGeminiFailure(
+        groqKey: String,
+        systemPrompt: String,
+        userPrompt: String,
+        geminiError: String,
+        errors: MutableList<String>
+    ): BrainTurnResult.Success? {
+        if (groqKey.isEmpty()) {
+            FileLogger.w(
+                TAG,
+                "Gemini fallback failed ($geminiError); Groq backup skipped (Groq key missing)."
+            )
+            errors.add("Groq: Groq key missing")
+            return null
+        }
+
+        FileLogger.w(
+            TAG,
+            "Gemini fallback failed ($geminiError); invoking Groq backup (${GroqClient.MODEL_ACCURATE_120B} -> ${GroqClient.MODEL_FAST_20B})."
+        )
+        return when (val groqBackup = groqClient.generateAction(
+            apiKey = groqKey,
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            models = GroqClient.FALLBACK_MODELS
+        )) {
+            is GroqResult.Success -> {
+                FileLogger.i(
+                    TAG,
+                    "Groq backup (${groqBackup.modelUsed}) succeeded in ${groqBackup.latencyMs}ms"
+                )
+                BrainTurnResult.Success(
+                    rawJson = groqBackup.rawJson,
+                    providerLabel = "groq/${groqBackup.modelUsed}, ${groqBackup.latencyMs}ms"
+                )
+            }
+            is GroqResult.Failure -> {
+                FileLogger.w(
+                    TAG,
+                    "Groq backup failed (${groqBackup.message}) alongside Gemini ($geminiError)."
+                )
+                errors.add("Groq backup: ${groqBackup.message}")
+                null
+            }
+        }
     }
 
     private suspend fun executeActionBatch(
@@ -1504,7 +1574,12 @@ class AgentController(
                     Log.w(TAG, "Failed to read input hint for node ${action.id}", e)
                     ""
                 }
-                val success = service.executeAction { typeText(action.id, action.text) }
+                val success = try {
+                    service.actionExecutor.typeTextWithRecovery(action.id, action.text)
+                } catch (e: Exception) {
+                    Log.e(TAG, "typeTextWithRecovery failed for node ${action.id}", e)
+                    false
+                }
                 if (success) {
                     recordStep(step, modelUsed, "type(#${action.id}, \"${action.text}\") — ${action.reason}", action.reason, true)
                     recordedSkillSteps.add(SkillStep(SkillCache.ACTION_TYPE_INPUT, inputLabel, action.text))
@@ -1951,6 +2026,7 @@ class AgentController(
         private const val TAG = "VoiceAgent"
         private const val PREFS_NAME = "voice_agent_prefs"
         private const val KEY_BRAIN_MODE = "brain_mode"
+        private const val KEY_GROQ_API_KEY = "groq_api_key"
         private const val BRAIN_MODE_ACCURATE = "accurate"
         private const val BRAIN_MODE_ULTRA_FAST = "ultra_fast"
         private const val MAX_STEPS = 12

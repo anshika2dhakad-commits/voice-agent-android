@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
 import com.voiceagent.app.safety.SafetyGuard
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 
 /**
@@ -32,6 +33,9 @@ class ActionExecutor(
 
     var lastClickFailureDetail: String = ""
         private set
+
+    @Volatile
+    private var lastTypeNodeNotFound: Boolean = false
 
     /**
      * Fuzzy-matches an installed launchable app by [appName] and starts its launcher activity.
@@ -357,6 +361,15 @@ class ActionExecutor(
             val badLabel = actualLabel.takeIf { it.isNotBlank() && it != "<empty>" } ?: labelToCheck
             lastClickFailureDetail =
                 "Refused to click '$badLabel' because it is a backup button, not Share/Send. Tap the photo once to reveal the Share bar."
+            Log.w(TAG, lastClickFailureDetail)
+            return false
+        }
+        if (isMismatchedMediaTapForInput(actualLabel, actionReason) ||
+            isMismatchedMediaTapForInput(labelToCheck, actionReason)
+        ) {
+            val badLabel = actualLabel.takeIf { it.isNotBlank() && it != "<empty>" } ?: labelToCheck
+            lastClickFailureDetail =
+                "Refused to click media element '$badLabel' when aiming for a message input box. Use 'type' on the visible EditText instead."
             Log.w(TAG, lastClickFailureDetail)
             return false
         }
@@ -751,24 +764,78 @@ class ActionExecutor(
      * Focuses the node mapped to [id] and sets its text to [text].
      */
     fun typeText(id: Int, text: String): Boolean {
+        lastTypeNodeNotFound = false
         val node = treeParser.getNode(id)
         if (node == null) {
+            lastTypeNodeNotFound = true
             Log.w(TAG, "typeText: node $id not found in current tree")
             return false
         }
 
+        val target = findEditableTarget(node) ?: node
+        return performSetTextOnNode(target, text, id)
+    }
+
+    /**
+     * Attempts [typeText], and if [id] was stale (`"node <id> not found in current tree"`), waits
+     * `350ms`, refreshes `rootInActiveWindow`, and types into the best matching visible `EditText`.
+     */
+    suspend fun typeTextWithRecovery(id: Int, text: String): Boolean {
+        if (typeText(id, text)) {
+            return true
+        }
+        if (!lastTypeNodeNotFound) {
+            return false
+        }
+
+        delay(TYPE_RECOVERY_DELAY_MS)
+        service.invalidateUiCache()
+        val root = service.getActiveRootSafe() ?: return false
+        val recoveredTarget = findBestVisibleEditableNode(root) ?: return false
+        Log.i(TAG, "typeTextWithRecovery: recovered visible EditText after stale node #$id")
+        return performSetTextOnNode(recoveredTarget, text, id)
+    }
+
+    private fun performSetTextOnNode(node: AccessibilityNodeInfo, text: String, logId: Int): Boolean {
         return try {
-            val target = findEditableTarget(node) ?: node
-            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
-            target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to type text into node $id", e)
+            Log.e(TAG, "Failed to type text into node $logId", e)
             false
         }
+    }
+
+    private fun findBestVisibleEditableNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val candidates = mutableListOf<Pair<Int, AccessibilityNodeInfo>>()
+        fun scan(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > MAX_SCROLL_SEARCH_DEPTH || !node.isVisibleToUser) return
+            val className = node.className?.toString().orEmpty()
+            if (node.isEditable || className.contains("EditText", ignoreCase = true)) {
+                val hintText = buildString {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        append(node.hintText?.toString().orEmpty()).append(' ')
+                    }
+                    append(node.contentDescription?.toString().orEmpty()).append(' ')
+                    append(node.text?.toString().orEmpty())
+                }.lowercase()
+                val score = when {
+                    hintText.contains("message") || hintText.contains("type") -> 3
+                    hintText.contains("search") -> 2
+                    else -> 1
+                }
+                candidates.add(score to node)
+            }
+            for (i in 0 until node.childCount) {
+                scan(node.getChild(i), depth + 1)
+            }
+        }
+        scan(root, 0)
+        return candidates.maxByOrNull { it.first }?.second
     }
 
     /**
@@ -1171,6 +1238,7 @@ class ActionExecutor(
         private const val PINCH_GESTURE_DURATION_MS = 300L
         private const val DRAG_GESTURE_DURATION_MS = 400L
         private const val SWIPE_GESTURE_DURATION_MS = 220L
+        private const val TYPE_RECOVERY_DELAY_MS = 350L
         private val LEADING_CONNECTOR_REGEX = Regex("^(?:and|then)\\b\\s*|^,\\s*", RegexOption.IGNORE_CASE)
         private val MEDIA_ITEM_DESC_REGEX = Regex(
             "(?:photo|image|video|screenshot)\\s+(?:taken|created|from)|^img[_-]|^vid[_-]",
@@ -1182,6 +1250,14 @@ class ActionExecutor(
         )
         private val SHARE_OR_SEND_REASON_REGEX = Regex(
             "\\b(?:share|send)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        private val INPUT_BOX_REASON_REGEX = Regex(
+            "\\b(?:message\\s+input|input\\s+box|type\\s+message|text\\s+field)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        private val MEDIA_ATTACHMENT_LABEL_REGEX = Regex(
+            "\\b(?:enlarge\\s+photo|photo|image|video)\\b",
             RegexOption.IGNORE_CASE
         )
         private val KNOWN_APP_PACKAGE_HINTS = mapOf(
@@ -1199,6 +1275,16 @@ class ActionExecutor(
             if (targetLabel.isNullOrBlank() || actionReason.isNullOrBlank()) return false
             return BACKUP_BUTTON_LABEL_REGEX.containsMatchIn(targetLabel.trim()) &&
                 SHARE_OR_SEND_REASON_REGEX.containsMatchIn(actionReason.trim())
+        }
+
+        /**
+         * Rejects tapping media preview elements (`Enlarge photo`, `Photo`, `Image`, `Video`) when
+         * the stated reason intends to interact with a message input box / text field.
+         */
+        internal fun isMismatchedMediaTapForInput(targetLabel: String?, actionReason: String?): Boolean {
+            if (targetLabel.isNullOrBlank() || actionReason.isNullOrBlank()) return false
+            return INPUT_BOX_REASON_REGEX.containsMatchIn(actionReason.trim()) &&
+                MEDIA_ATTACHMENT_LABEL_REGEX.containsMatchIn(targetLabel.trim())
         }
     }
 }

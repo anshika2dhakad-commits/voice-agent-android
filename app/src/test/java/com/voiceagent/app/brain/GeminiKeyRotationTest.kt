@@ -162,4 +162,12 @@ class GeminiKeyRotationTest {
         assertEquals("gemini-3.5-flash-lite", (fellBack as GeminiResult.Success).modelUsed)
         assertEquals(listOf("gemini-3.8-flash", "gemini-3.5-flash-lite"), fallbackModelsSeen)
     }
+
+    @Test
+    fun readTimeouts_grantNineSecondsToPrimaryLiteModelsAndSixSecondsToEscalation() {
+        assertEquals(9L, GeminiClient.readTimeoutSecondsForModel("gemini-3.5-flash-lite"))
+        assertEquals(9L, GeminiClient.readTimeoutSecondsForModel("gemini-3.1-flash-lite"))
+        assertEquals(6L, GeminiClient.readTimeoutSecondsForModel("gemini-3.8-flash"))
+        assertEquals(6L, GeminiClient.readTimeoutSecondsForModel("gemini-4-hydrogen"))
+    }
 }

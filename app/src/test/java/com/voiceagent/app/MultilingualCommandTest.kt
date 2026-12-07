@@ -249,5 +249,24 @@ class MultilingualCommandTest {
             "up",
             LocalCommandRouter.parseSingleScrollDirection("upar scroll karo upar kuchh scroll karo")
         )
+
+        assertEquals("down" to 3, LocalCommandRouter.parseScrollCommand("teen bar niche scroll karo"))
+        assertEquals("up" to 2, LocalCommandRouter.parseScrollCommand("do bar upar scroll karo"))
+        assertEquals("up" to 2, LocalCommandRouter.parseScrollCommand("do bar upar call karo"))
+        assertEquals("up" to 2, LocalCommandRouter.parseScrollCommand("upar 2 bar scroll karo"))
+        assertEquals(null, LocalCommandRouter.parseCallCommand("do bar upar call karo"))
+
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(2),
+            LocalCommandRouter.parseOverlayOrGestureCommand("to par click karo")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(2),
+            LocalCommandRouter.parseOverlayOrGestureCommand("too per click karo")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(2),
+            LocalCommandRouter.parseOverlayOrGestureCommand("super click karo")
+        )
     }
 }

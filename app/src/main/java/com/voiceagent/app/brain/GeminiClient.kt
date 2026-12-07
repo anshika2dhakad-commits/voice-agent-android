@@ -238,8 +238,13 @@ class GeminiClient(
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
+        val client = if (readTimeoutSecondsForModel(model) == PRIMARY_READ_TIMEOUT_SECONDS) {
+            primaryFastHttpClient
+        } else {
+            sharedHttpClient
+        }
         return try {
-            sharedHttpClient.newCall(request).execute().use { response ->
+            client.newCall(request).execute().use { response ->
                 HttpAttempt(
                     code = response.code,
                     body = response.body?.string().orEmpty()
@@ -308,11 +313,18 @@ class GeminiClient(
         private const val TIMEOUT_OR_503_COOLDOWN_MS = 2 * 60_000L
         private const val DEFAULT_429_COOLDOWN_MS = 5 * 60_000L
         private const val DAILY_QUOTA_429_COOLDOWN_MS = 60 * 60_000L
+        private const val PRIMARY_READ_TIMEOUT_SECONDS = 9L
+        private const val ESCALATION_READ_TIMEOUT_SECONDS = 6L
         private const val MAX_OUTPUT_TOKENS = 250
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val RETRY_DELAY_REGEX = Regex("\"retryDelay\"\\s*:\\s*\"(\\d+(?:\\.\\d+)?)s\"")
 
         private val MINIMAL_THINKING_MODELS = setOf(
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite"
+        )
+
+        private val PRIMARY_FAST_MODELS = setOf(
             "gemini-3.5-flash-lite",
             "gemini-3.1-flash-lite"
         )
@@ -325,9 +337,25 @@ class GeminiClient(
             .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(ESCALATION_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .writeTimeout(6, TimeUnit.SECONDS)
             .build()
+
+        private val primaryFastHttpClient: OkHttpClient = sharedHttpClient.newBuilder()
+            .readTimeout(PRIMARY_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build()
+
+        /**
+         * Returns `9s` read timeout for primary fast flash-lite models to absorb 5-7s mobile spikes,
+         * and `6s` for heavier escalation models.
+         */
+        internal fun readTimeoutSecondsForModel(model: String): Long {
+            return if (model.trim().lowercase() in PRIMARY_FAST_MODELS) {
+                PRIMARY_READ_TIMEOUT_SECONDS
+            } else {
+                ESCALATION_READ_TIMEOUT_SECONDS
+            }
+        }
 
         val DEFAULT_FALLBACK_MODELS: List<String> = listOf(
             "gemini-3.5-flash-lite",

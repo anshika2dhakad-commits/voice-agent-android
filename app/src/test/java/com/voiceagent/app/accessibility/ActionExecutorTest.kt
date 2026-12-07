@@ -46,4 +46,14 @@ class ActionExecutorTest {
         assertFalse(AgentAccessibilityService.isSystemScreenshotShareLabel("Back up now"))
         assertFalse(AgentAccessibilityService.isSystemScreenshotShareLabel("Edit"))
     }
+
+    @Test
+    fun mediaTapGuard_blocksMediaClicksWhenAimingForMessageInput() {
+        assertTrue(ActionExecutor.isMismatchedMediaTapForInput("Enlarge photo", "Tap message input box"))
+        assertTrue(ActionExecutor.isMismatchedMediaTapForInput("Photo", "Focus text field to type message"))
+        assertTrue(ActionExecutor.isMismatchedMediaTapForInput("Video", "Click input box"))
+
+        assertFalse(ActionExecutor.isMismatchedMediaTapForInput("Message", "Tap message input box"))
+        assertFalse(ActionExecutor.isMismatchedMediaTapForInput("Photo", "Open first photo to share"))
+    }
 }

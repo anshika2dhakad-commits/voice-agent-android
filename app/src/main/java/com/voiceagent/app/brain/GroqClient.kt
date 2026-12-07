@@ -57,10 +57,13 @@ class GroqClient {
             currentCoroutineContext().ensureActive()
 
             if (model in unavailableModels) {
+                lastFailure = "$model unavailable (HTTP 404)"
                 continue
             }
             val blockedUntil = rateLimitedUntilMs[model] ?: 0L
             if (nowMs < blockedUntil) {
+                val remainingSec = ((blockedUntil - nowMs) / 1000L).coerceAtLeast(1L)
+                lastFailure = "$model rate-limit cooldown (${remainingSec}s left)"
                 continue
             }
 
