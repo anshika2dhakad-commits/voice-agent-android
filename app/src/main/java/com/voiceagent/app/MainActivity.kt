@@ -184,6 +184,9 @@ private fun VoiceAgentScreen(agentController: AgentController) {
     var hasNotificationAccess by remember { mutableStateOf(AgentNotificationListener.isAccessEnabled(context)) }
     var hasContactsPermission by remember { mutableStateOf(hasPermission(context, Manifest.permission.READ_CONTACTS)) }
     var hasCallPhonePermission by remember { mutableStateOf(hasPermission(context, Manifest.permission.CALL_PHONE)) }
+    var hasMediaPermission by remember {
+        mutableStateOf(AgentAccessibilityService.hasMediaImagesPermission(context))
+    }
 
     var geminiKeys by remember { mutableStateOf(GeminiClient.getConfiguredKeys(context)) }
     var newGeminiKeyInput by remember { mutableStateOf("") }
@@ -311,6 +314,12 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         hasCallPhonePermission = granted
     }
 
+    val mediaPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasMediaPermission = granted || AgentAccessibilityService.hasMediaImagesPermission(context)
+    }
+
     fun refreshPermissions() {
         isAccessibilityEnabled = isAccessibilityServiceEnabled(context)
         hasMicPermission = hasPermission(context, Manifest.permission.RECORD_AUDIO)
@@ -319,6 +328,7 @@ private fun VoiceAgentScreen(agentController: AgentController) {
         hasNotificationAccess = AgentNotificationListener.isAccessEnabled(context)
         hasContactsPermission = hasPermission(context, Manifest.permission.READ_CONTACTS)
         hasCallPhonePermission = hasPermission(context, Manifest.permission.CALL_PHONE)
+        hasMediaPermission = AgentAccessibilityService.hasMediaImagesPermission(context)
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -410,6 +420,20 @@ private fun VoiceAgentScreen(agentController: AgentController) {
             granted = hasCallPhonePermission,
             actionLabel = "Allow",
             onAction = { callPhoneLauncher.launch(Manifest.permission.CALL_PHONE) }
+        )
+
+        PermissionRow(
+            title = "Media / Files Access (Optional)",
+            granted = hasMediaPermission,
+            actionLabel = "Allow",
+            onAction = {
+                val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    Manifest.permission.READ_MEDIA_IMAGES
+                } else {
+                    Manifest.permission.READ_EXTERNAL_STORAGE
+                }
+                mediaPermissionLauncher.launch(permission)
+            }
         )
 
         Button(

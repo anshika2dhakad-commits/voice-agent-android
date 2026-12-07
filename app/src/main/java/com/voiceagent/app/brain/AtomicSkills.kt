@@ -52,55 +52,81 @@ object AtomicSkills {
             return SkillResult(false, "Paused for privacy on this banking or password screen.")
         }
 
-        val uri = service.captureScreenshotUri(context)
-            ?: return SkillResult(false, "Could not capture screenshot.")
-
         val targetApp = appName.trim().ifEmpty { "WhatsApp" }
-        val targetPackage = if (targetApp.equals("WhatsApp", ignoreCase = true)) {
-            service.actionExecutor.findPackageNameForApp("WhatsApp") ?: WHATSAPP_PACKAGE
-        } else {
-            service.actionExecutor.findPackageNameForApp(targetApp)
-        }
-
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "image/png"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            if (!targetPackage.isNullOrBlank()) {
-                setPackage(targetPackage)
+        when (val captureOutcome = service.captureScreenshotForShare(context)) {
+            is AgentAccessibilityService.ScreenshotCaptureOutcome.Blocked -> {
+                return SkillResult(false, "Paused for privacy on this banking or password screen.")
             }
-        }
+            is AgentAccessibilityService.ScreenshotCaptureOutcome.Failed -> {
+                return SkillResult(false, "Could not capture screenshot.")
+            }
+            is AgentAccessibilityService.ScreenshotCaptureOutcome.SystemShareOverlayClicked -> {
+                FileLogger.i(TAG, "AtomicSkills: using system screenshot Share sheet fallback for '$cleanContact' via $targetApp")
+                delay(PICKER_LAUNCH_SETTLE_MS)
+                service.invalidateUiCache()
+                val appTapped = service.executeAction {
+                    findAndTapVerified(targetApp, exactWord = true, actionReason = "Choose $targetApp in Sharesheet")
+                }
+                if (!appTapped) {
+                    return SkillResult(
+                        success = false,
+                        message = "Opened screenshot share sheet; continuing via mini-loop.",
+                        needsMiniLoop = true,
+                        miniLoopGoal = "Choose $targetApp, select '$cleanContact', and tap Send to share the screenshot."
+                    )
+                }
+                delay(PICKER_LAUNCH_SETTLE_MS)
+                service.invalidateUiCache()
+            }
+            is AgentAccessibilityService.ScreenshotCaptureOutcome.UriReady -> {
+                val uri = captureOutcome.uri
+                val targetPackage = if (targetApp.equals("WhatsApp", ignoreCase = true)) {
+                    service.actionExecutor.findPackageNameForApp("WhatsApp") ?: WHATSAPP_PACKAGE
+                } else {
+                    service.actionExecutor.findPackageNameForApp(targetApp)
+                }
 
-        val launched = try {
-            context.applicationContext.startActivity(shareIntent)
-            FileLogger.i(TAG, "AtomicSkills: launched ACTION_SEND to package=$targetPackage for '$cleanContact'")
-            true
-        } catch (e: Exception) {
-            FileLogger.w(TAG, "Targeted ACTION_SEND ($targetPackage) failed: ${e.message}; retrying chooser")
-            try {
-                val fallback = Intent(Intent.ACTION_SEND).apply {
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "image/png"
                     putExtra(Intent.EXTRA_STREAM, uri)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                context.applicationContext.startActivity(
-                    Intent.createChooser(fallback, "Share screenshot").apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (!targetPackage.isNullOrBlank()) {
+                        setPackage(targetPackage)
                     }
-                )
-                true
-            } catch (e2: Exception) {
-                Log.e(TAG, "Failed launching ACTION_SEND chooser", e2)
-                false
+                }
+
+                val launched = try {
+                    context.applicationContext.startActivity(shareIntent)
+                    FileLogger.i(TAG, "AtomicSkills: launched ACTION_SEND to package=$targetPackage for '$cleanContact'")
+                    true
+                } catch (e: Exception) {
+                    FileLogger.w(TAG, "Targeted ACTION_SEND ($targetPackage) failed: ${e.message}; retrying chooser")
+                    try {
+                        val fallback = Intent(Intent.ACTION_SEND).apply {
+                            type = "image/png"
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.applicationContext.startActivity(
+                            Intent.createChooser(fallback, "Share screenshot").apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                        )
+                        true
+                    } catch (e2: Exception) {
+                        Log.e(TAG, "Failed launching ACTION_SEND chooser", e2)
+                        false
+                    }
+                }
+
+                if (!launched) {
+                    return SkillResult(false, "Could not open $targetApp to share screenshot.")
+                }
+
+                delay(PICKER_LAUNCH_SETTLE_MS)
+                service.invalidateUiCache()
             }
         }
-
-        if (!launched) {
-            return SkillResult(false, "Could not open $targetApp to share screenshot.")
-        }
-
-        delay(PICKER_LAUNCH_SETTLE_MS)
-        service.invalidateUiCache()
 
         // Step 5: Select exact contact (direct first, else Search & Select verified)
         var contactTapped = service.executeAction {

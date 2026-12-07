@@ -1,5 +1,7 @@
 package com.voiceagent.app.accessibility
 
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -15,5 +17,33 @@ class ActionExecutorTest {
         assertFalse(ActionExecutor.isMismatchedBackupTap("Share", "Tapping share button"))
         assertFalse(ActionExecutor.isMismatchedBackupTap("Send", "Send photo"))
         assertFalse(ActionExecutor.isMismatchedBackupTap("Back up now", "User asked to back up photos"))
+    }
+
+    @Test
+    fun screenshotFallback_buildsSecondsBasedMediaStoreQuery_andMatchesSystemShareLabel() {
+        val captureStartMs = 1_765_000_123_456L
+        val expectedMinSec = (captureStartMs / 1000L) - 5L
+
+        val api34Spec = AgentAccessibilityService.buildMediaStoreScreenshotQuerySpec(
+            captureStartTimeMs = captureStartMs,
+            sdkInt = 34
+        )
+        assertEquals(expectedMinSec, api34Spec.minEpochSec)
+        assertTrue(api34Spec.selection.contains("date_added >= ?", ignoreCase = true))
+        assertTrue(api34Spec.selection.contains("date_modified >= ?", ignoreCase = true))
+        assertTrue(api34Spec.selection.contains("is_pending = 0", ignoreCase = true))
+        assertArrayEquals(arrayOf(expectedMinSec.toString(), expectedMinSec.toString()), api34Spec.selectionArgs)
+        assertTrue(api34Spec.sortOrder.contains("DESC"))
+
+        val api28Spec = AgentAccessibilityService.buildMediaStoreScreenshotQuerySpec(
+            captureStartTimeMs = captureStartMs,
+            sdkInt = 28
+        )
+        assertFalse(api28Spec.selection.contains("is_pending", ignoreCase = true))
+
+        assertTrue(AgentAccessibilityService.isSystemScreenshotShareLabel("Share"))
+        assertTrue(AgentAccessibilityService.isSystemScreenshotShareLabel("Share screenshot"))
+        assertFalse(AgentAccessibilityService.isSystemScreenshotShareLabel("Back up now"))
+        assertFalse(AgentAccessibilityService.isSystemScreenshotShareLabel("Edit"))
     }
 }

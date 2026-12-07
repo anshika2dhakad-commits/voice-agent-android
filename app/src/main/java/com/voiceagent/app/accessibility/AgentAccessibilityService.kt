@@ -1,9 +1,11 @@
 package com.voiceagent.app.accessibility
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
@@ -15,8 +17,10 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.RequiresApi
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.voiceagent.app.safety.SafetyGuard
+import com.voiceagent.app.utils.FileLogger
 import com.voiceagent.app.voice.AssistantBarOverlay
 import com.voiceagent.app.voice.FloatingOverlayService
 import com.voiceagent.app.voice.NumberOverlayManager
@@ -239,13 +243,37 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Structured result of [captureScreenshotForShare] covering direct URI capture and
+     * Android's system screenshot overlay Share fallback.
+     */
+    sealed class ScreenshotCaptureOutcome {
+        data class UriReady(val uri: Uri) : ScreenshotCaptureOutcome()
+        object SystemShareOverlayClicked : ScreenshotCaptureOutcome()
+        object Blocked : ScreenshotCaptureOutcome()
+        object Failed : ScreenshotCaptureOutcome()
+    }
+
+    /**
      * Captures the current screen cleanly (excluding banking/UPI screens and hiding assistant overlays)
      * and returns a FileProvider or MediaStore [Uri] ready for `Intent.ACTION_SEND`, or `null` on failure.
      */
     suspend fun captureScreenshotUri(context: Context): Uri? {
+        return when (val outcome = captureScreenshotForShare(context)) {
+            is ScreenshotCaptureOutcome.UriReady -> outcome.uri
+            else -> null
+        }
+    }
+
+    /**
+     * Captures the current screen for sharing using:
+     * 1) API 30+ `AccessibilityService.takeScreenshot()` -> local cache FileProvider URI
+     * 2) `GLOBAL_ACTION_TAKE_SCREENSHOT` -> seconds-based MediaStore polling (`IS_PENDING = 0`)
+     * 3) Live Accessibility tree check for Android's `"Share"` / `"Share screenshot"` overlay button.
+     */
+    suspend fun captureScreenshotForShare(context: Context): ScreenshotCaptureOutcome {
         if (isBlockedScreen()) {
-            Log.w(TAG, "captureScreenshotUri refused on blocked banking/password screen")
-            return null
+            Log.w(TAG, "captureScreenshotForShare refused on blocked banking/password screen")
+            return ScreenshotCaptureOutcome.Blocked
         }
 
         val appCtx = context.applicationContext
@@ -257,11 +285,12 @@ class AgentAccessibilityService : AccessibilityService() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val api30Uri = captureViaTakeScreenshotApi30(appCtx)
                 if (api30Uri != null) {
-                    return api30Uri
+                    return ScreenshotCaptureOutcome.UriReady(api30Uri)
                 }
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val captureStartTimeMs = System.currentTimeMillis()
                 val triggered = try {
                     performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
                 } catch (e: Exception) {
@@ -269,17 +298,52 @@ class AgentAccessibilityService : AccessibilityService() {
                     false
                 }
                 if (triggered) {
-                    delay(GLOBAL_SCREENSHOT_SETTLE_MS)
-                    return withContext(Dispatchers.IO) {
-                        queryRecentMediaStoreScreenshot(appCtx)
-                    }
+                    return pollMediaStoreOrClickSystemShare(appCtx, captureStartTimeMs)
                 }
             }
-            return null
+            return ScreenshotCaptureOutcome.Failed
         } finally {
             FloatingOverlayService.setTemporarilyHidden(false)
             AssistantBarOverlay.setTemporarilyHidden(false)
         }
+    }
+
+    private suspend fun pollMediaStoreOrClickSystemShare(
+        context: Context,
+        captureStartTimeMs: Long
+    ): ScreenshotCaptureOutcome {
+        val hasPermission = hasMediaImagesPermission(context)
+        delay(SYSTEM_SHARE_OVERLAY_WAIT_MS)
+
+        var elapsedMs = SYSTEM_SHARE_OVERLAY_WAIT_MS
+        while (elapsedMs <= MEDIASTORE_POLL_TIMEOUT_MS) {
+            val uri = withContext(Dispatchers.IO) {
+                queryRecentMediaStoreScreenshot(context, captureStartTimeMs, hasPermission)
+            }
+            if (uri != null) {
+                return ScreenshotCaptureOutcome.UriReady(uri)
+            }
+
+            // If media read permission isn't granted, MediaStore won't reveal SystemUI screenshots;
+            // tap the live system screenshot "Share" / "Share screenshot" button while still visible.
+            if (!hasPermission && clickSystemScreenshotShareButton()) {
+                return ScreenshotCaptureOutcome.SystemShareOverlayClicked
+            }
+
+            delay(MEDIASTORE_POLL_INTERVAL_MS)
+            elapsedMs += MEDIASTORE_POLL_INTERVAL_MS
+        }
+
+        val finalUri = withContext(Dispatchers.IO) {
+            queryRecentMediaStoreScreenshot(context, captureStartTimeMs, hasPermission)
+        }
+        if (finalUri != null) {
+            return ScreenshotCaptureOutcome.UriReady(finalUri)
+        }
+        if (clickSystemScreenshotShareButton()) {
+            return ScreenshotCaptureOutcome.SystemShareOverlayClicked
+        }
+        return ScreenshotCaptureOutcome.Failed
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -295,13 +359,15 @@ class AgentAccessibilityService : AccessibilityService() {
                         }
 
                         override fun onFailure(errorCode: Int) {
-                            Log.w(TAG, "takeScreenshot failed with errorCode=$errorCode")
+                            Log.w(TAG, "takeScreenshot failed with errorCode=$errorCode; falling back to MediaStore")
                             if (cont.isActive) cont.resume(null)
                         }
                     }
                 )
             } catch (e: SecurityException) {
-                Log.w(TAG, "takeScreenshot SecurityException; falling back to GLOBAL_ACTION_TAKE_SCREENSHOT", e)
+                val hint = "Accessibility capability cache stale: toggle Accessibility OFF/ON once to enable fast takeScreenshot()"
+                Log.w(TAG, hint, e)
+                FileLogger.w(TAG, hint)
                 if (cont.isActive) cont.resume(null)
             } catch (e: Exception) {
                 Log.e(TAG, "takeScreenshot threw exception", e)
@@ -358,24 +424,34 @@ class AgentAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun queryRecentMediaStoreScreenshot(context: Context): Uri? {
-        val minEpochSec = (System.currentTimeMillis() - RECENT_MEDIASTORE_WINDOW_MS) / 1000L
+    private fun queryRecentMediaStoreScreenshot(
+        context: Context,
+        captureStartTimeMs: Long,
+        hasPermission: Boolean
+    ): Uri? {
+        val spec = buildMediaStoreScreenshotQuerySpec(
+            captureStartTimeMs = captureStartTimeMs,
+            sdkInt = Build.VERSION.SDK_INT
+        )
         val projection = arrayOf(
             MediaStore.Images.Media._ID,
-            MediaStore.Images.Media.DATE_ADDED
+            MediaStore.Images.Media.DATE_ADDED,
+            MediaStore.Images.Media.DATE_MODIFIED
         )
-        val selection = "${MediaStore.Images.Media.DATE_ADDED} >= ?"
-        val selectionArgs = arrayOf(minEpochSec.toString())
-        val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
 
         return try {
             context.contentResolver.query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                 projection,
-                selection,
-                selectionArgs,
-                sortOrder
+                spec.selection,
+                spec.selectionArgs,
+                spec.sortOrder
             )?.use { cursor ->
+                val rowCount = cursor.count
+                FileLogger.d(
+                    TAG,
+                    "MediaStore screenshot poll: rows=$rowCount minEpochSec=${spec.minEpochSec} mediaPermission=$hasPermission"
+                )
                 val idIdx = cursor.getColumnIndex(MediaStore.Images.Media._ID)
                 if (idIdx >= 0 && cursor.moveToFirst()) {
                     val id = cursor.getLong(idIdx)
@@ -385,9 +461,80 @@ class AgentAccessibilityService : AccessibilityService() {
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed querying MediaStore for recent screenshot", e)
+            Log.e(TAG, "Failed querying MediaStore for recent screenshot (mediaPermission=$hasPermission)", e)
             null
         }
+    }
+
+    /**
+     * Checks all active system and app windows for Android's floating screenshot overlay button
+     * labeled `"Share"` or `"Share screenshot"` and taps it when found.
+     */
+    internal fun clickSystemScreenshotShareButton(): Boolean {
+        return try {
+            val candidateRoots = buildList {
+                windows?.forEach { window ->
+                    if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) return@forEach
+                    val r = window.root ?: return@forEach
+                    val pkg = r.packageName?.toString().orEmpty()
+                    if (pkg != packageName && !SafetyGuard.isBlockedPackage(pkg)) {
+                        add(r)
+                    }
+                }
+                rootInActiveWindow?.let { activeRoot ->
+                    val pkg = activeRoot.packageName?.toString().orEmpty()
+                    if (pkg != packageName && !SafetyGuard.isBlockedPackage(pkg)) {
+                        add(activeRoot)
+                    }
+                }
+            }
+
+            for (root in candidateRoots) {
+                val shareNode = findSystemShareButtonNode(root, depth = 0) ?: continue
+                val clickable = findClickableAncestorOrSelf(shareNode) ?: shareNode
+                if (clickable.isEnabled && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    FileLogger.i(TAG, "Tapped system screenshot overlay button: '${shareNode.text ?: shareNode.contentDescription}'")
+                    invalidateUiCache()
+                    return true
+                }
+            }
+            false
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed checking system screenshot Share overlay", e)
+            false
+        }
+    }
+
+    private fun findSystemShareButtonNode(
+        node: AccessibilityNodeInfo?,
+        depth: Int
+    ): AccessibilityNodeInfo? {
+        if (node == null || depth > 18) return null
+        if (node.isVisibleToUser) {
+            val labelText = node.text?.toString()?.trim().orEmpty()
+            val labelDesc = node.contentDescription?.toString()?.trim().orEmpty()
+            if (isSystemScreenshotShareLabel(labelText) || isSystemScreenshotShareLabel(labelDesc)) {
+                return node
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val found = findSystemShareButtonNode(node.getChild(i), depth + 1)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun findClickableAncestorOrSelf(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        var current = node
+        var steps = 0
+        while (current != null && steps < 5) {
+            if (current.isClickable && current.isEnabled) {
+                return current
+            }
+            current = current.parent
+            steps++
+        }
+        return null
     }
 
     private fun refreshLiveCache() {
@@ -441,10 +588,66 @@ class AgentAccessibilityService : AccessibilityService() {
         private const val CACHE_DEBOUNCE_MS = 120L
         private const val CACHE_FRESH_TTL_MS = 500L
         private const val OVERLAY_HIDE_SETTLE_MS = 150L
-        private const val GLOBAL_SCREENSHOT_SETTLE_MS = 1800L
-        private const val RECENT_MEDIASTORE_WINDOW_MS = 10_000L
+        private const val SYSTEM_SHARE_OVERLAY_WAIT_MS = 700L
+        private const val MEDIASTORE_POLL_INTERVAL_MS = 300L
+        private const val MEDIASTORE_POLL_TIMEOUT_MS = 3500L
+        private const val SCREENSHOT_LOOKBACK_SECONDS = 5L
         private const val SCREENSHOT_RETENTION_MS = 10 * 60_000L
         private const val SHARED_SCREENSHOTS_DIR = "shared_screenshots"
+
+        data class MediaStoreScreenshotQuerySpec(
+            val minEpochSec: Long,
+            val selection: String,
+            val selectionArgs: Array<String>,
+            val sortOrder: String
+        )
+
+        /**
+         * Builds the seconds-based [MediaStore] screenshot query (checking both `DATE_ADDED` and
+         * `DATE_MODIFIED`, and excluding `IS_PENDING != 0` writes on API 29+).
+         */
+        fun buildMediaStoreScreenshotQuerySpec(
+            captureStartTimeMs: Long,
+            sdkInt: Int = Build.VERSION.SDK_INT
+        ): MediaStoreScreenshotQuerySpec {
+            val minEpochSec = (captureStartTimeMs / 1000L) - SCREENSHOT_LOOKBACK_SECONDS
+            val dateClause = "(${MediaStore.Images.Media.DATE_ADDED} >= ? OR ${MediaStore.Images.Media.DATE_MODIFIED} >= ?)"
+            val selection = if (sdkInt >= Build.VERSION_CODES.Q) {
+                "$dateClause AND ${MediaStore.Images.Media.IS_PENDING} = 0"
+            } else {
+                dateClause
+            }
+            val minSecStr = minEpochSec.toString()
+            return MediaStoreScreenshotQuerySpec(
+                minEpochSec = minEpochSec,
+                selection = selection,
+                selectionArgs = arrayOf(minSecStr, minSecStr),
+                sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+            )
+        }
+
+        /**
+         * Returns true when a node label matches Android's system screenshot overlay Share action.
+         */
+        fun isSystemScreenshotShareLabel(rawLabel: String): Boolean {
+            val normalized = rawLabel.trim()
+                .lowercase()
+                .replace(Regex("\\s+"), " ")
+            return normalized == "share" || normalized == "share screenshot"
+        }
+
+        /**
+         * Returns true when the runtime media/storage permission needed to query [MediaStore]
+         * screenshots is granted.
+         */
+        fun hasMediaImagesPermission(context: Context): Boolean {
+            val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                Manifest.permission.READ_MEDIA_IMAGES
+            } else {
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            }
+            return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+        }
 
         @Volatile
         var instance: AgentAccessibilityService? = null
