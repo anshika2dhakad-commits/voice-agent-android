@@ -22,8 +22,10 @@ import com.voiceagent.app.accessibility.AgentAccessibilityService
 import com.voiceagent.app.safety.SafetyGuard
 
 /**
- * Gemini-style bottom overlay sheet displaying live spoken transcripts, active progress status,
- * a glowing top animated edge gradient, and a 1-tap Cancel/Stop button without stealing focus.
+ * Gemini-style assistant overlay:
+ * - Bottom glowing sheet for LISTENING, SPEAKING, ASK_USER, DONE, and PRIVACY_NOTICE.
+ * - Compact slim TOP pill (just below the status bar) during PROCESSING / acting so bottom app
+ *   controls (Google Photos Share bar, WhatsApp Send button, keyboard/nav) are never covered.
  */
 object AssistantBarOverlay {
 
@@ -42,8 +44,10 @@ object AssistantBarOverlay {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var windowManager: WindowManager? = null
+    private var windowParams: WindowManager.LayoutParams? = null
     private var rootContainer: FrameLayout? = null
     private var cardContainer: LinearLayout? = null
+    private var contentRowView: LinearLayout? = null
     private var glowBarView: View? = null
     private var transcriptView: TextView? = null
     private var statusView: TextView? = null
@@ -61,7 +65,7 @@ object AssistantBarOverlay {
     }
 
     /**
-     * Shows the active bottom bar in LISTENING mode with live pulsing mic gradient.
+     * Shows the glowing bottom bar in LISTENING mode with live pulsing mic gradient.
      */
     fun showListening(context: Context, prompt: String = "Listening...") {
         mainHandler.post {
@@ -74,6 +78,7 @@ object AssistantBarOverlay {
             if (!ensureAttached(ctx)) return@post
             currentMode = BarMode.LISTENING
             applyCardVisibilityAndAlpha()
+            morphLayoutForMode(ctx, isTopSlimPill = false)
             transcriptView?.text = prompt
             statusView?.text = "Speak your command..."
             statusView?.visibility = View.VISIBLE
@@ -110,7 +115,8 @@ object AssistantBarOverlay {
     }
 
     /**
-     * Transitions the bar to PROCESSING mode (amber/indigo shimmer) with final transcript & status.
+     * Morphs into a compact slim TOP pill below the status bar while the agent executes UI actions
+     * so bottom app toolbars and Send buttons stay completely uncovered.
      */
     fun showProcessing(
         context: Context,
@@ -130,6 +136,7 @@ object AssistantBarOverlay {
             if (!transcript.isNullOrBlank()) {
                 transcriptView?.text = transcript.trim()
             }
+            morphLayoutForMode(ctx, isTopSlimPill = true)
             statusView?.text = status.ifBlank { "Working..." }
             statusView?.visibility = View.VISIBLE
             stopButtonView?.visibility = View.VISIBLE
@@ -140,17 +147,20 @@ object AssistantBarOverlay {
     }
 
     /**
-     * Updates the sub-line progress text while processing (`Opening Photos...`, `Tapping Anshu...`).
+     * Updates step progress text and keeps the overlay docked cleanly at the TOP while acting.
      */
     fun updateStatus(status: String) {
         val clean = status.trim()
         if (clean.isEmpty()) return
         mainHandler.post {
             if (currentMode == BarMode.HIDDEN) return@post
+            val ctx = rootContainer?.context ?: return@post
             if (isPrivacyBlocked()) {
-                val ctx = rootContainer?.context ?: return@post
                 showPrivacyNoticeInternal(ctx.applicationContext, "Paused for privacy")
                 return@post
+            }
+            if (currentMode == BarMode.PROCESSING) {
+                morphLayoutForMode(ctx.applicationContext, isTopSlimPill = true)
             }
             statusView?.text = clean
             statusView?.visibility = View.VISIBLE
@@ -158,7 +168,7 @@ object AssistantBarOverlay {
     }
 
     /**
-     * Shows SPEAKING mode (soft teal glow) with optional auto-dismiss scheduling.
+     * Shows the bottom sheet in SPEAKING mode (soft teal glow) with optional auto-dismiss delay.
      */
     fun showSpeaking(
         context: Context,
@@ -176,6 +186,7 @@ object AssistantBarOverlay {
             if (!ensureAttached(ctx)) return@post
             currentMode = BarMode.SPEAKING
             applyCardVisibilityAndAlpha()
+            morphLayoutForMode(ctx, isTopSlimPill = false)
             if (!transcript.isNullOrBlank()) {
                 transcriptView?.text = transcript.trim()
             }
@@ -213,7 +224,7 @@ object AssistantBarOverlay {
     }
 
     /**
-     * Immediately hides and detaches the bottom overlay bar.
+     * Immediately hides and detaches the overlay bar.
      */
     fun hideImmediate() {
         mainHandler.post {
@@ -227,6 +238,7 @@ object AssistantBarOverlay {
         if (!ensureAttached(context)) return
         currentMode = BarMode.PRIVACY_NOTICE
         applyCardVisibilityAndAlpha()
+        morphLayoutForMode(context, isTopSlimPill = false)
         transcriptView?.text = "Privacy Protection Active"
         statusView?.text = message
         statusView?.visibility = View.VISIBLE
@@ -366,8 +378,10 @@ object AssistantBarOverlay {
 
         return try {
             wm.addView(root, params)
+            windowParams = params
             rootContainer = root
             cardContainer = card
+            contentRowView = contentRow
             glowBarView = glowBar
             transcriptView = transcriptTv
             statusView = statusTv
@@ -380,6 +394,79 @@ object AssistantBarOverlay {
         }
     }
 
+    private fun morphLayoutForMode(context: Context, isTopSlimPill: Boolean) {
+        val root = rootContainer ?: return
+        val params = windowParams ?: return
+        val card = cardContainer ?: return
+        val contentRow = contentRowView ?: return
+        val glow = glowBarView ?: return
+        val transcript = transcriptView ?: return
+        val status = statusView ?: return
+        val stopBtn = stopButtonView ?: return
+        val density = context.resources.displayMetrics.density
+
+        if (isTopSlimPill) {
+            params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            params.width = WindowManager.LayoutParams.WRAP_CONTENT
+            params.y = readStatusBarHeight(context) + (6 * density).toInt()
+            val hPad = (16 * density).toInt()
+            root.setPadding(hPad, 0, hPad, 0)
+            card.layoutParams = (card.layoutParams as? FrameLayout.LayoutParams)?.apply {
+                width = FrameLayout.LayoutParams.WRAP_CONTENT
+            }
+            glow.layoutParams = (glow.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                height = (3 * density).toInt()
+            }
+            contentRow.setPadding((14 * density).toInt(), (7 * density).toInt(), (10 * density).toInt(), (7 * density).toInt())
+            transcript.visibility = View.GONE
+            status.setTextColor(Color.WHITE)
+            status.typeface = Typeface.DEFAULT_BOLD
+            status.textSize = 13f
+            status.maxLines = 1
+            status.setPadding(0, 0, 0, 0)
+            val slimStopPx = (26 * density).toInt()
+            stopBtn.textSize = 12f
+            stopBtn.layoutParams = (stopBtn.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                width = slimStopPx
+                height = slimStopPx
+                marginStart = (8 * density).toInt()
+            }
+        } else {
+            params.gravity = Gravity.BOTTOM or Gravity.FILL_HORIZONTAL
+            params.width = WindowManager.LayoutParams.MATCH_PARENT
+            params.y = 0
+            val sideMarginPx = (12 * density).toInt()
+            val navHeightPx = readNavigationBarHeight(context) + (10 * density).toInt()
+            root.setPadding(sideMarginPx, 0, sideMarginPx, navHeightPx)
+            card.layoutParams = (card.layoutParams as? FrameLayout.LayoutParams)?.apply {
+                width = FrameLayout.LayoutParams.MATCH_PARENT
+            }
+            glow.layoutParams = (glow.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                height = (4 * density).toInt()
+            }
+            contentRow.setPadding((16 * density).toInt(), (12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt())
+            transcript.visibility = View.VISIBLE
+            status.setTextColor(Color.parseColor("#CBD5E1"))
+            status.typeface = Typeface.DEFAULT
+            status.textSize = 13f
+            status.maxLines = 2
+            status.setPadding(0, (3 * density).toInt(), 0, 0)
+            val fullStopPx = (34 * density).toInt()
+            stopBtn.textSize = 15f
+            stopBtn.layoutParams = (stopBtn.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                width = fullStopPx
+                height = fullStopPx
+                marginStart = (10 * density).toInt()
+            }
+        }
+
+        try {
+            windowManager?.updateViewLayout(root, params)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed updating AssistantBarOverlay layout: ${e.message}")
+        }
+    }
+
     private fun readNavigationBarHeight(context: Context): Int {
         return try {
             val res = context.resources
@@ -387,6 +474,16 @@ object AssistantBarOverlay {
             if (id > 0) res.getDimensionPixelSize(id) else 0
         } catch (_: Exception) {
             0
+        }
+    }
+
+    private fun readStatusBarHeight(context: Context): Int {
+        return try {
+            val res = context.resources
+            val id = res.getIdentifier("status_bar_height", "dimen", "android")
+            if (id > 0) res.getDimensionPixelSize(id) else (24 * context.resources.displayMetrics.density).toInt()
+        } catch (_: Exception) {
+            (24 * context.resources.displayMetrics.density).toInt()
         }
     }
 
@@ -505,8 +602,10 @@ object AssistantBarOverlay {
         } catch (e: Exception) {
             Log.w(TAG, "Failed removing AssistantBarOverlay window: ${e.message}")
         } finally {
+            windowParams = null
             rootContainer = null
             cardContainer = null
+            contentRowView = null
             glowBarView = null
             transcriptView = null
             statusView = null

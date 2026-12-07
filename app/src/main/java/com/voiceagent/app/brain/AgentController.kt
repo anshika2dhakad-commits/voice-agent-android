@@ -862,9 +862,15 @@ class AgentController(
 
                 val isStuck = sameScreenCount >= 2
                 val escalatedModel = GeminiClient.ESCALATED_FALLBACK_MODELS.firstOrNull().orEmpty()
+                val geminiKeyCount = maxOf(
+                    1,
+                    GeminiClient.parseApiKeys(apiKey)
+                        .ifEmpty { GeminiClient.getConfiguredKeys(service) }
+                        .size
+                )
                 val canEscalate = isStuck &&
                     escalatedModel.isNotEmpty() &&
-                    !GeminiClient.isModelCoolingDown(escalatedModel)
+                    !GeminiClient.isModelCoolingDown(escalatedModel, keyCount = geminiKeyCount)
                 val modelsToUse = if (canEscalate) {
                     appendLog("Step $step/$MAX_STEPS: Screen unchanged for 2 steps -> escalating to $escalatedModel")
                     GeminiClient.ESCALATED_FALLBACK_MODELS
@@ -1208,7 +1214,10 @@ class AgentController(
                 }
                 is GeminiResult.Error -> {
                     errors.add("Gemini: ${geminiResult.message}")
-                    Log.w(TAG, "Gemini fallback failed (${geminiResult.message}); trying Groq 20B.")
+                    FileLogger.w(
+                        TAG,
+                        "Gemini fallback failed (${geminiResult.message}); invoking Groq backup (${GroqClient.MODEL_FAST_20B})."
+                    )
                 }
             }
         }
@@ -1221,12 +1230,19 @@ class AgentController(
                 models = listOf(GroqClient.MODEL_FAST_20B)
             )) {
                 is GroqResult.Success -> {
+                    FileLogger.i(
+                        TAG,
+                        "Groq backup (${groq20.modelUsed}) succeeded in ${groq20.latencyMs}ms"
+                    )
                     return BrainTurnResult.Success(
                         rawJson = groq20.rawJson,
                         providerLabel = "groq/${groq20.modelUsed}, ${groq20.latencyMs}ms"
                     )
                 }
-                is GroqResult.Failure -> errors.add("Groq 20B: ${groq20.message}")
+                is GroqResult.Failure -> {
+                    FileLogger.w(TAG, "Groq backup failed: ${groq20.message}")
+                    errors.add("Groq 20B: ${groq20.message}")
+                }
             }
         }
 
@@ -1358,7 +1374,7 @@ class AgentController(
                 recordSkillOnSuccess = true,
                 bypassSafetyGuard = bypassSafetyGuard,
                 service = service
-            ) { targetId, targetLabel -> clickById(targetId, targetLabel) }
+            ) { targetId, targetLabel -> clickById(targetId, targetLabel, action.reason) }
             is AgentAction.LongPress -> executeTargetedGestureAction(
                 step = step,
                 modelUsed = modelUsed,

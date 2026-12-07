@@ -297,8 +297,19 @@ class ActionExecutor(
      * If node [id] does not match [expectedLabel], scans the fresh UI tree for the exact-word
      * match and auto-corrects before tapping (or fails safely with [lastClickFailureDetail]).
      */
-    fun clickById(id: Int, expectedLabel: String? = null): Boolean {
+    fun clickById(id: Int, expectedLabel: String? = null, actionReason: String? = null): Boolean {
         val node = resolveTargetNode(id, expectedLabel, actionVerb = "Click") ?: return false
+        val actualLabel = describeNodeActualText(node)
+        val labelToCheck = expectedLabel?.takeIf { it.isNotBlank() } ?: actualLabel
+        if (isMismatchedBackupTap(actualLabel, actionReason) ||
+            isMismatchedBackupTap(labelToCheck, actionReason)
+        ) {
+            val badLabel = actualLabel.takeIf { it.isNotBlank() && it != "<empty>" } ?: labelToCheck
+            lastClickFailureDetail =
+                "Refused to click '$badLabel' because it is a backup button, not Share/Send. Tap the photo once to reveal the Share bar."
+            Log.w(TAG, lastClickFailureDetail)
+            return false
+        }
         return try {
             performClickOrCoordinateTap(node, id)
         } catch (e: Exception) {
@@ -1115,5 +1126,22 @@ class ActionExecutor(
             "(?:photo|image|video|screenshot)\\s+(?:taken|created|from)|^img[_-]|^vid[_-]",
             RegexOption.IGNORE_CASE
         )
+        private val BACKUP_BUTTON_LABEL_REGEX = Regex(
+            "\\b(?:back\\s*up(?:\\s+now)?|backing\\s+up)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        private val SHARE_OR_SEND_REASON_REGEX = Regex(
+            "\\b(?:share|send)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        /**
+         * Rejects tapping cloud-backup UI buttons when the agent's stated intent is Share or Send.
+         */
+        internal fun isMismatchedBackupTap(targetLabel: String?, actionReason: String?): Boolean {
+            if (targetLabel.isNullOrBlank() || actionReason.isNullOrBlank()) return false
+            return BACKUP_BUTTON_LABEL_REGEX.containsMatchIn(targetLabel.trim()) &&
+                SHARE_OR_SEND_REASON_REGEX.containsMatchIn(actionReason.trim())
+        }
     }
 }

@@ -30,7 +30,8 @@ sealed class GeminiResult {
 }
 
 /**
- * Lightweight OkHttp REST client for Gemini with multi-key rotation and per-(keyIndex, model) cooldowns.
+ * Lightweight OkHttp REST client for Gemini with multi-key rotation, per-(keyIndex, model)
+ * cooldowns, model-specific thinkingConfig handling, and automatic HTTP 400 recovery.
  */
 class GeminiClient(
     private val nowProvider: () -> Long = { System.currentTimeMillis() },
@@ -82,8 +83,8 @@ class GeminiClient(
             if (model in unavailableModels) {
                 continue
             }
-            val payload = if (requestExecutor != null) "{}" else buildRequestPayload(model, systemPrompt, userPrompt)
 
+            var modelAbortedBy400 = false
             for (keyIndex in keys.indices) {
                 currentCoroutineContext().ensureActive()
                 if (keyIndex in invalidSet) {
@@ -94,12 +95,33 @@ class GeminiClient(
                     continue
                 }
 
+                val payloadWithThinking = buildRequestPayload(
+                    model = model,
+                    systemPrompt = systemPrompt,
+                    userPrompt = userPrompt,
+                    includeThinkingConfig = true
+                )
                 val startNs = System.nanoTime()
-                val attempt = if (requestExecutor != null) {
-                    requestExecutor.invoke(keys[keyIndex], model, payload)
-                } else {
-                    executeHttpCall(keys[keyIndex], model, payload)
+                var attempt = invokeAttempt(keys[keyIndex], model, payloadWithThinking)
+
+                // Auto-recover on HTTP 400 mentioning thinkingConfig / Thinking level
+                if (attempt.code == 400 &&
+                    isThinkingConfigHttp400(attempt.body) &&
+                    resolveThinkingLevel(model) != null
+                ) {
+                    FileLogger.w(
+                        TAG,
+                        "Gemini [key #${keyIndex + 1}/${keys.size}, $model] HTTP 400 on thinkingConfig; retrying once without thinkingConfig."
+                    )
+                    val retryPayload = buildRequestPayload(
+                        model = model,
+                        systemPrompt = systemPrompt,
+                        userPrompt = userPrompt,
+                        includeThinkingConfig = false
+                    )
+                    attempt = invokeAttempt(keys[keyIndex], model, retryPayload)
                 }
+
                 val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
 
                 if (attempt.exception != null) {
@@ -107,8 +129,7 @@ class GeminiClient(
                     if (ex is CancellationException) throw ex
                     val isTimeout = ex is SocketTimeoutException ||
                         ex.message?.contains("timeout", ignoreCase = true) == true
-                    val cooldownMs = TIMEOUT_OR_503_COOLDOWN_MS
-                    cooldownMap[keyIndex to model] = nowProvider() + cooldownMs
+                    cooldownMap[keyIndex to model] = nowProvider() + TIMEOUT_OR_503_COOLDOWN_MS
                     val reason = ex.message?.takeIf { it.isNotBlank() } ?: ex.javaClass.simpleName
                     lastFailure = if (isTimeout) {
                         "Timeout calling $model ($reason)"
@@ -158,6 +179,19 @@ class GeminiClient(
                             "Gemini [key #${keyIndex + 1}/${keys.size}, $model] HTTP 429; rotating key (cooldown ${cooldownMs / 1000}s)."
                         )
                     }
+                    400 -> {
+                        // Put model on cooldown for all keys and move to the next fallback model
+                        val cooldownUntil = nowProvider() + TIMEOUT_OR_503_COOLDOWN_MS
+                        for (idx in keys.indices) {
+                            cooldownMap[idx to model] = cooldownUntil
+                        }
+                        FileLogger.w(
+                            TAG,
+                            "Gemini [key #${keyIndex + 1}/${keys.size}, $model] HTTP 400 ($apiError); cooling down $model and advancing fallback."
+                        )
+                        modelAbortedBy400 = true
+                        break
+                    }
                     404 -> {
                         unavailableModels.add(model)
                         FileLogger.w(TAG, "Gemini $model returned HTTP 404; marking model unavailable.")
@@ -171,14 +205,28 @@ class GeminiClient(
                         )
                     }
                     else -> {
-                        FileLogger.e(TAG, "Gemini [key #${keyIndex + 1}/${keys.size}, $model] HTTP $code: $apiError")
-                        return GeminiResult.Error(lastFailure)
+                        cooldownMap[keyIndex to model] = nowProvider() + TIMEOUT_OR_503_COOLDOWN_MS
+                        FileLogger.e(
+                            TAG,
+                            "Gemini [key #${keyIndex + 1}/${keys.size}, $model] HTTP $code: $apiError; trying next."
+                        )
                     }
                 }
+            }
+            if (modelAbortedBy400) {
+                continue
             }
         }
 
         return GeminiResult.Error(lastFailure)
+    }
+
+    private suspend fun invokeAttempt(apiKey: String, model: String, payload: String): HttpAttempt {
+        return if (requestExecutor != null) {
+            requestExecutor.invoke(apiKey, model, payload)
+        } else {
+            executeHttpCall(apiKey, model, payload)
+        }
     }
 
     private fun executeHttpCall(apiKey: String, model: String, payload: String): HttpAttempt {
@@ -204,35 +252,6 @@ class GeminiClient(
         } catch (e: Exception) {
             HttpAttempt(code = -1, body = "", exception = e)
         }
-    }
-
-    private fun buildRequestPayload(model: String, systemPrompt: String, userPrompt: String): String {
-        val generationConfig = JSONObject().apply {
-            put("responseMimeType", "application/json")
-            put("temperature", 0.1)
-            put("maxOutputTokens", MAX_OUTPUT_TOKENS)
-            if (model.startsWith("gemini-3")) {
-                put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
-            }
-        }
-        return JSONObject().apply {
-            put(
-                "systemInstruction",
-                JSONObject().put(
-                    "parts",
-                    JSONArray().put(JSONObject().put("text", systemPrompt))
-                )
-            )
-            put(
-                "contents",
-                JSONArray().put(
-                    JSONObject()
-                        .put("role", "user")
-                        .put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
-                )
-            )
-            put("generationConfig", generationConfig)
-        }.toString() ?: "{}"
     }
 
     private fun extractCandidateText(responseBody: String): String? {
@@ -269,10 +288,15 @@ class GeminiClient(
         return try {
             val errObj = JSONObject(responseBody).optJSONObject("error")
             val message = errObj?.optString("message")?.trim()
-            if (!message.isNullOrEmpty()) message else responseBody.take(180)
+            if (!message.isNullOrEmpty()) message else extractErrorFallback(responseBody)
         } catch (_: Exception) {
-            responseBody.take(180)
+            extractErrorFallback(responseBody)
         }
+    }
+
+    private fun extractErrorFallback(responseBody: String): String {
+        val match = Regex("\"message\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"").find(responseBody)
+        return match?.groupValues?.getOrNull(1)?.take(180) ?: responseBody.take(180)
     }
 
     companion object {
@@ -287,6 +311,11 @@ class GeminiClient(
         private const val MAX_OUTPUT_TOKENS = 250
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val RETRY_DELAY_REGEX = Regex("\"retryDelay\"\\s*:\\s*\"(\\d+(?:\\.\\d+)?)s\"")
+
+        private val MINIMAL_THINKING_MODELS = setOf(
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite"
+        )
 
         private val unavailableModels: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
         private val globalCooldownUntilMs = ConcurrentHashMap<Pair<Int, String>, Long>()
@@ -313,6 +342,60 @@ class GeminiClient(
             "gemini-3.1-flash-lite",
             "gemini-4-hydrogen"
         )
+
+        /**
+         * Sends `"MINIMAL"` thinking level ONLY for flash-lite models that support it; omits
+         * `thinkingConfig` for `gemini-3.8-flash`, `gemini-4-hydrogen`, and other non-lite models.
+         */
+        internal fun resolveThinkingLevel(model: String): String? {
+            return if (model.trim().lowercase() in MINIMAL_THINKING_MODELS) "MINIMAL" else null
+        }
+
+        internal fun isThinkingConfigHttp400(responseBody: String): Boolean {
+            val lower = responseBody.lowercase()
+            return lower.contains("thinking level") ||
+                lower.contains("thinkinglevel") ||
+                lower.contains("thinkingconfig") ||
+                lower.contains("thinking_config")
+        }
+
+        internal fun buildRequestPayload(
+            model: String,
+            systemPrompt: String,
+            userPrompt: String,
+            includeThinkingConfig: Boolean = true
+        ): String {
+            val thinkingLevel = if (includeThinkingConfig) resolveThinkingLevel(model) else null
+            val thinkingJson = if (thinkingLevel != null) {
+                ""","thinkingConfig":{"thinkingLevel":"${escapeJsonString(thinkingLevel)}"}"""
+            } else {
+                ""
+            }
+            return """{"systemInstruction":{"parts":[{"text":"${escapeJsonString(systemPrompt)}"}]},"contents":[{"role":"user","parts":[{"text":"${escapeJsonString(userPrompt)}"}]}],"generationConfig":{"responseMimeType":"application/json","temperature":0.1,"maxOutputTokens":$MAX_OUTPUT_TOKENS$thinkingJson}}"""
+        }
+
+        private fun escapeJsonString(value: String): String {
+            val sb = StringBuilder(value.length + 16)
+            for (ch in value) {
+                when (ch) {
+                    '"' -> sb.append("\\\"")
+                    '\\' -> sb.append("\\\\")
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    '\b' -> sb.append("\\b")
+                    '\u000C' -> sb.append("\\f")
+                    else -> {
+                        if (ch.code < 0x20) {
+                            sb.append(String.format("\\u%04x", ch.code))
+                        } else {
+                            sb.append(ch)
+                        }
+                    }
+                }
+            }
+            return sb.toString()
+        }
 
         /**
          * Returns true when [model] is unavailable or all [keyCount] keys are cooling down for it.

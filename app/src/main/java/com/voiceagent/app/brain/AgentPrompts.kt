@@ -78,6 +78,9 @@ object AgentPrompts {
         - When the user asks to open an app (e.g., Contacts), return "done" immediately once that app is open—NEVER ask "Which app would you like me to open next?".
         - In WhatsApp or Share flows, selecting a contact only opens the preview/caption screen. NEVER return "done" until you have actually tapped the Send button.
         - In WhatsApp, if tapping a contact opens a profile popup showing "Message" / "Message contact", tap "Message" instead of pressing go_back.
+        - NEVER click "Back up now", "Backing up", or cloud-sync buttons when the user wants to Share or Send a photo.
+        - In Google Photos, if "Share" is not visible in the UI list, tap the center of the photo ONCE to reveal the bottom toolbar. If "Share" is still not visible, check "More options" or report honestly instead of clicking an unrelated button.
+        - Your "reason" and target "label" must match: never claim "Tapping share button" while clicking a node labeled "Backing up…".
         - Use `go_home` whenever the user wants to close/exit an app or return to the phone's home screen—do NOT click an in-app back button or return `done` while still inside an app.
         - Use `go_back` to press the Android system Back button.
         - Use `open_app` if the target app is not on screen. If `open_app` fails because it is not installed, do NOT guess alternate names more than once—immediately use `ask_user` to ask whether to install from Play Store.
