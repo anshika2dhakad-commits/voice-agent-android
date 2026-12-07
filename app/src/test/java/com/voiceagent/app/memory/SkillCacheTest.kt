@@ -125,4 +125,38 @@ class SkillCacheTest {
         assertEquals("Chrome", match?.variables?.get("{app}"))
         assertEquals("weather", match?.variables?.get("{query}"))
     }
+
+    @Test
+    fun parameterizesEmojiDecoratedContactLabel_intoOrdinalAndContactSlots() {
+        val dir = tempFolder.newFolder("skill_cache_emoji_contact_test")
+        val recordedSteps = listOf(
+            SkillStep(SkillCache.ACTION_OPEN_APP, "Photos", ""),
+            SkillStep(SkillCache.ACTION_CLICK_LABEL, "Screenshot taken on 07-Dec-2026, 11:20:00", ""),
+            SkillStep(SkillCache.ACTION_CLICK_LABEL, "Share", ""),
+            SkillStep(SkillCache.ACTION_CLICK_LABEL, "WhatsApp", ""),
+            SkillStep(SkillCache.ACTION_CLICK_LABEL, "Anshika 🐼", ""),
+            SkillStep(SkillCache.ACTION_CLICK_LABEL, "Send", "")
+        )
+
+        val saved = SkillCache.learnFromExecutionInDir(
+            dir = dir,
+            goal = "in photos select latest screenshot and send it to Anshika",
+            steps = recordedSteps,
+            visitedPackages = listOf("com.voiceagent.app", "com.google.android.apps.photos", "com.whatsapp")
+        )
+        assertNotNull(saved)
+        val skill = saved ?: return
+        assertTrue(skill.pattern.contains("{ordinal}"))
+        assertTrue(skill.pattern.contains("{contact}"))
+        assertEquals("in photos select {ordinal} screenshot and send it to {contact}", skill.pattern)
+        assertEquals(SkillCache.ACTION_SELECT_GRID_ITEM, skill.steps[1].action)
+        assertEquals("{ordinal}", skill.steps[1].targetLabel)
+        assertEquals("{contact}", skill.steps[4].targetLabel)
+
+        val match = SkillCache.findMatchInDir(dir, "in photos select second screenshot and send it to Rahul")
+        assertNotNull(match)
+        assertEquals("2", match?.variables?.get("{ordinal}"))
+        assertEquals("Rahul", match?.variables?.get("{contact}"))
+        assertEquals("Rahul", match?.resolveTemplate(skill.steps[4].targetLabel))
+    }
 }

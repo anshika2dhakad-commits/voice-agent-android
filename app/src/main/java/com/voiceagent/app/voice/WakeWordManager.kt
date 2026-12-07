@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
@@ -206,6 +207,7 @@ class WakeWordManager(context: Context) {
 
     private fun stopSpeechServiceOnly() {
         synchronized(stateLock) {
+            val hadActiveMic = speechService != null || recognizer != null
             try {
                 speechService?.stop()
             } catch (e: Exception) {
@@ -224,6 +226,9 @@ class WakeWordManager(context: Context) {
                 Log.w(TAG, "Vosk Recognizer.close skipped: ${e.message}")
             }
             recognizer = null
+            if (hadActiveMic) {
+                lastMicReleaseElapsedMs = SystemClock.elapsedRealtime()
+            }
         }
     }
 
@@ -300,6 +305,20 @@ class WakeWordManager(context: Context) {
         private const val DEFAULT_WAKE_PHRASE = "hey nova"
         private const val MODEL_URL =
             "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip"
+
+        @Volatile
+        private var lastMicReleaseElapsedMs: Long = 0L
+
+        /**
+         * Returns remaining milliseconds (up to [guardMs]) since Vosk last released [android.media.AudioRecord],
+         * allowing callers to avoid microphone contention when starting SpeechRecognizer / FastSttManager.
+         */
+        fun remainingHandoffGuardMs(guardMs: Long = 300L): Long {
+            val releasedAt = lastMicReleaseElapsedMs
+            if (releasedAt <= 0L) return 0L
+            val elapsed = SystemClock.elapsedRealtime() - releasedAt
+            return (guardMs - elapsed).coerceIn(0L, guardMs)
+        }
 
         private val downloadMutex = Mutex()
         private val downloadClient: OkHttpClient = OkHttpClient.Builder()

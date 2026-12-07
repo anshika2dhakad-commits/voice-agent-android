@@ -24,6 +24,7 @@ import android.telecom.TelecomManager
 import android.util.Log
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
+import com.voiceagent.app.MainActivity
 import com.voiceagent.app.accessibility.AgentAccessibilityService
 import com.voiceagent.app.knowledge.DocumentVault
 import com.voiceagent.app.knowledge.FileOpenOutcome
@@ -34,6 +35,7 @@ import com.voiceagent.app.memory.SkillCache
 import com.voiceagent.app.notifications.AgentNotificationListener
 import com.voiceagent.app.safety.SafetyGuard
 import com.voiceagent.app.utils.FileLogger
+import com.voiceagent.app.voice.FloatingOverlayService
 import com.voiceagent.app.voice.NumberOverlayManager
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -172,6 +174,16 @@ class LocalCommandRouter {
         if (!isMultiStep) {
             handleLayer1(command, lower, service)?.let { return it }
             handleLayer2(command, lower, service)?.let { return it }
+        } else {
+            parseSingleScrollDirection(lower)?.let { direction ->
+                val ok = service.executeAction { scroll(direction) }
+                return if (ok) {
+                    service.invalidateUiCache()
+                    RouteResult.Handled("Scrolled $direction.")
+                } else {
+                    RouteResult.NotHandled
+                }
+            }
         }
         return RouteResult.NotHandled
     }
@@ -391,6 +403,7 @@ class LocalCommandRouter {
         lower: String,
         service: AgentAccessibilityService
     ): RouteResult? {
+        handleStopAssistant(lower, service)?.let { return it }
         handleNotificationRead(lower, service)?.let { return it }
         handleNavigationAndScreen(lower, service)?.let { return it }
         handleOverlayOrGesture(lower, service)?.let { return it }
@@ -405,6 +418,17 @@ class LocalCommandRouter {
         handleCallContact(original, service)?.let { return it }
         handleSingleOpenApp(original, service)?.let { return it }
         return null
+    }
+
+    private fun handleStopAssistant(
+        lower: String,
+        context: Context
+    ): RouteResult? {
+        if (!isStopAssistantCommand(lower)) {
+            return null
+        }
+        FloatingOverlayService.requestStopAssistant(context)
+        return RouteResult.Handled("Stopping assistant.")
     }
 
     private fun handleNotificationRead(
@@ -1175,6 +1199,16 @@ class LocalCommandRouter {
         service: AgentAccessibilityService
     ): RouteResult? {
         val appName = parseOpenAppTarget(original) ?: return null
+        if (isSelfAssistantAlias(appName)) {
+            val intent = Intent(service, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                )
+            }
+            return launchIntent(service, intent, "Opened Jarvis.", "open Jarvis")
+        }
         val opened = service.executeAction { openApp(appName) }
         return if (opened) {
             RouteResult.Handled("Opened $appName.")
@@ -1353,7 +1387,7 @@ class LocalCommandRouter {
         val trimmed = original.trim()
         val hinglishMultiMatch = OPEN_APP_HINGLISH_MULTI_REGEX.matchEntire(trimmed)
         if (hinglishMultiMatch != null) {
-            val appCandidate = hinglishMultiMatch.groupValues[1].trim()
+            val appCandidate = stripTrailingAppPostposition(hinglishMultiMatch.groupValues[1])
             val rest = hinglishMultiMatch.groupValues[2].trim()
             if (appCandidate.isNotEmpty()) {
                 val prefixMatch = service.actionExecutor.openAppByPrefix(appCandidate)
@@ -1618,29 +1652,73 @@ class LocalCommandRouter {
         }
 
         /**
-         * Extracts the app name from `"open <app>"`, `"<app> kholo"`, `"<app> open karo"`, `"<app> खोलो"`.
+         * Returns true when [rawCommand] asks to stop the voice assistant overlay/listening locally.
+         */
+        fun isStopAssistantCommand(rawCommand: String): Boolean {
+            val lower = normalizeCommandText(rawCommand)
+                .lowercase()
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            return lower in STOP_ASSISTANT_PHRASES
+        }
+
+        /**
+         * Returns true when [appName] refers to this assistant app itself.
+         */
+        fun isSelfAssistantAlias(appName: String): Boolean {
+            return appName.trim().lowercase(Locale.ROOT) in SELF_ASSISTANT_ALIASES
+        }
+
+        /**
+         * Strips trailing Hinglish/Hindi postpositions (`ko`, `ka`, `ki`, `को`) from extracted app names.
+         */
+        private fun stripTrailingAppPostposition(rawApp: String): String {
+            return TRAILING_APP_POSTPOSITION_REGEX.replace(rawApp.trim(), "").trim()
+        }
+
+        /**
+         * Extracts the app name from `"open <app>"`, `"<app> kholo"`, `"<app> open karo"`, `"<app> खोलो"`,
+         * stripping trailing Hindi postpositions such as `"ko"` in `"Jarvis ko open karo"`.
          */
         fun parseOpenAppTarget(rawCommand: String): String? {
             val trimmed = normalizeCommandText(rawCommand).trim()
             if (trimmed.isEmpty()) return null
-            val match = OPEN_APP_REGEX.matchEntire(trimmed)
-                ?: OPEN_APP_SUFFIX_REGEX.matchEntire(trimmed)
-                ?: return null
-            return match.groupValues[1].trim().ifEmpty { null }
+            val openMatch = OPEN_APP_REGEX.matchEntire(trimmed)
+            if (openMatch != null) {
+                return stripTrailingAppPostposition(openMatch.groupValues[1]).ifEmpty { null }
+            }
+            val suffixMatch = OPEN_APP_SUFFIX_REGEX.matchEntire(trimmed) ?: return null
+            return stripTrailingAppPostposition(suffixMatch.groupValues[1]).ifEmpty { null }
         }
 
         /**
          * Parses single-step English, Hinglish, and Hindi scroll commands into `"up"` or `"down"`.
          */
         fun parseSingleScrollDirection(lower: String): String? {
-            return when (lower.trim()) {
+            val clean = lower.replace(Regex("[,\\.!?;:।]+"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            when (clean) {
                 "scroll down", "niche scroll karo", "neeche scroll karo", "niche karo",
                 "neeche karo", "niche jao", "neeche jao",
-                "नीचे स्क्रॉल करो", "नीचे करो", "नीचे जाओ" -> "down"
+                "नीचे स्क्रॉल करो", "नीचे करो", "नीचे जाओ" -> return "down"
                 "scroll up", "upar scroll karo", "upar karo", "upar jao",
-                "ऊपर स्क्रॉल करो", "ऊपर करो", "ऊपर जाओ" -> "up"
-                else -> null
+                "ऊपर स्क्रॉल करो", "ऊपर करो", "ऊपर जाओ" -> return "up"
             }
+
+            val hasScrollVerb = SCROLL_WORD_REGEX.containsMatchIn(clean)
+            if (!hasScrollVerb || SCROLL_DISQUALIFIER_REGEX.containsMatchIn(clean)) {
+                return null
+            }
+            val wantsUp = UP_DIRECTION_REGEX.containsMatchIn(clean)
+            val wantsDown = DOWN_DIRECTION_REGEX.containsMatchIn(clean)
+            if (wantsUp && !wantsDown) {
+                return "up"
+            }
+            if (wantsDown && !wantsUp) {
+                return "down"
+            }
+            return null
         }
 
         /**
@@ -1975,7 +2053,7 @@ class LocalCommandRouter {
         )
 
         private val POLITE_PREFIX_REGEX = Regex(
-            "^(?:hey\\s+jarvis|ok\\s+jarvis|jarvis|please|can\\s+you|could\\s+you|would\\s+you|tell\\s+me)\\b[,:\\s]*",
+            "^(?:hey\\s+jarvis|ok\\s+jarvis|jarvis(?!\\s+(?:ko|ka|ki|को|kholo|chalu|band|stop|खोलो|बंद|open\\s+karo)\\b)|please|can\\s+you|could\\s+you|would\\s+you|tell\\s+me)\\b[,:\\s]*",
             RegexOption.IGNORE_CASE
         )
 
@@ -2141,10 +2219,36 @@ class LocalCommandRouter {
         )
 
         private val TAP_NUMBER_REGEX = Regex(
-            "^(?:click|tap|open|select|number)\\s+(?:on\\s+)?(?:number\\s+)?(\\d+|to|too|for|won)$"
+            "^(?:click|tap|open|select|number)\\s+(?:on\\s+)?(?:number\\s+)?(\\S+)$"
         )
         private val HINGLISH_TAP_NUMBER_REGEX = Regex(
-            "^(?:(?:number|नंबर)\\s+)?(\\S+)\\s+(?:par\\s+(?:click|tap)\\s+karo|(?:click|tap)\\s+karo|dabao|kholo|दबाओ|खोलो|पर\\s+(?:क्लिक|टैप)\\s+करो)$"
+            "^(?:(?:number|नंबर)\\s+)?(\\S+)\\s+(?:(?:par|per|pe|pay|ko|को|पर)\\s+)?(?:click(?:\\s+karo)?|tap(?:\\s+karo)?|dabao|daba|kholo|दबाओ|खोलो|क्लिक(?:\\s+करो)?|टैप(?:\\s+करो)?)$"
+        )
+        private val TRAILING_APP_POSTPOSITION_REGEX = Regex(
+            "(?:\\s+(?:ko|ka|ki|को))+$",
+            RegexOption.IGNORE_CASE
+        )
+        private val SELF_ASSISTANT_ALIASES = setOf("jarvis", "assistant", "voice agent")
+        private val STOP_ASSISTANT_PHRASES = setOf(
+            "stop assistant",
+            "stop assistant karo",
+            "assistant stop karo",
+            "assistant band karo",
+            "assistant ko band karo",
+            "jarvis band karo",
+            "jarvis ko band karo",
+            "jarvis stop karo",
+            "stop jarvis",
+            "stop listening",
+            "असिस्टेंट बंद करो",
+            "जार्विस बंद करो"
+        )
+        private val SCROLL_WORD_REGEX = Regex("(?:\\bscroll\\b|स्क्रॉल)", RegexOption.IGNORE_CASE)
+        private val UP_DIRECTION_REGEX = Regex("(?:\\b(?:upar|up)\\b|ऊपर)", RegexOption.IGNORE_CASE)
+        private val DOWN_DIRECTION_REGEX = Regex("(?:\\b(?:niche|neeche|down)\\b|नीचे)", RegexOption.IGNORE_CASE)
+        private val SCROLL_DISQUALIFIER_REGEX = Regex(
+            "(?:\\b(?:open|kholo|click|tap|dabao|type|write|send|bhej|bhejo|share|call|search|find|continuously|keep|times?|baar|bar)\\b|खोलो|भेज|भेजो|दबाओ|बार)",
+            RegexOption.IGNORE_CASE
         )
         private val LONG_PRESS_NUMBER_REGEX = Regex(
             "^(?:long\\s+press|long-press|hold|press\\s+and\\s+hold)\\s+(?:on\\s+)?(?:number\\s+)?(\\d+|to|too|for|won)$"

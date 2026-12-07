@@ -215,4 +215,39 @@ class MultilingualCommandTest {
         assertEquals("3", match?.resolveTemplate(match.skill.steps[1].targetLabel))
         assertEquals("Priya", match?.resolveTemplate(match.skill.steps[4].targetLabel))
     }
+
+    @Test
+    fun logcatFixes_routeNumberPerClick_jarvisPostposition_stopAssistant_andRepeatedUparScroll() {
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(8),
+            LocalCommandRouter.parseOverlayOrGestureCommand("8 per click karo")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(8),
+            LocalCommandRouter.parseOverlayOrGestureCommand("click 8")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(8),
+            LocalCommandRouter.parseOverlayOrGestureCommand("tap 8")
+        )
+        assertEquals(
+            LocalOverlayOrGestureAction.TapNumber(8),
+            LocalCommandRouter.parseOverlayOrGestureCommand("number 8")
+        )
+
+        val jarvisTarget = LocalCommandRouter.parseOpenAppTarget("Jarvis ko open karo")
+        assertEquals("Jarvis", jarvisTarget)
+        assertTrue(LocalCommandRouter.isSelfAssistantAlias(jarvisTarget.orEmpty()))
+        assertTrue(LocalCommandRouter.isSelfAssistantAlias("Assistant"))
+
+        assertTrue(LocalCommandRouter.isStopAssistantCommand("stop assistant karo"))
+        assertTrue(LocalCommandRouter.isStopAssistantCommand("assistant band karo"))
+        assertTrue(LocalCommandRouter.isStopAssistantCommand("jarvis band karo"))
+        assertTrue(LocalCommandRouter.isStopAssistantCommand("stop listening"))
+
+        assertEquals(
+            "up",
+            LocalCommandRouter.parseSingleScrollDirection("upar scroll karo upar kuchh scroll karo")
+        )
+    }
 }

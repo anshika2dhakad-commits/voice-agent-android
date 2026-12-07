@@ -133,6 +133,11 @@ object NumberOverlayManager {
      */
     fun isShowing(): Boolean = targets.isNotEmpty() || activeOverlayView != null
 
+    /**
+     * Alias for [isShowing] indicating numbered badges are currently visible on screen.
+     */
+    fun isVisible(): Boolean = isShowing()
+
     private fun collectInteractiveTargets(
         node: AccessibilityNodeInfo?,
         depth: Int,

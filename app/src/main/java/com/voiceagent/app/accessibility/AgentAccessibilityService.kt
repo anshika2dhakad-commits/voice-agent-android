@@ -300,6 +300,9 @@ class AgentAccessibilityService : AccessibilityService() {
                         }
                     }
                 )
+            } catch (e: SecurityException) {
+                Log.w(TAG, "takeScreenshot SecurityException; falling back to GLOBAL_ACTION_TAKE_SCREENSHOT", e)
+                if (cont.isActive) cont.resume(null)
             } catch (e: Exception) {
                 Log.e(TAG, "takeScreenshot threw exception", e)
                 if (cont.isActive) cont.resume(null)
@@ -438,8 +441,8 @@ class AgentAccessibilityService : AccessibilityService() {
         private const val CACHE_DEBOUNCE_MS = 120L
         private const val CACHE_FRESH_TTL_MS = 500L
         private const val OVERLAY_HIDE_SETTLE_MS = 150L
-        private const val GLOBAL_SCREENSHOT_SETTLE_MS = 1200L
-        private const val RECENT_MEDIASTORE_WINDOW_MS = 5000L
+        private const val GLOBAL_SCREENSHOT_SETTLE_MS = 1800L
+        private const val RECENT_MEDIASTORE_WINDOW_MS = 10_000L
         private const val SCREENSHOT_RETENTION_MS = 10 * 60_000L
         private const val SHARED_SCREENSHOTS_DIR = "shared_screenshots"
 

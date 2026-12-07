@@ -406,10 +406,12 @@ object SkillCache {
 
         // 4) Generalize remaining non-generic clicked labels if not yet captured
         var fallbackVarCount = 1
+        val hasOrdinalInGoal = replacements.any { it.placeholder == SLOT_ORDINAL }
         for (step in rawSteps) {
             if (step.action != ACTION_CLICK_LABEL) continue
-            val candidate = normalizeCommand(step.targetLabel)
+            val candidate = normalizeCommand(stripContactDecorations(step.targetLabel))
             if (candidate in GENERIC_UI_LABELS || candidate in SHARE_APPS) continue
+            if (hasOrdinalInGoal && !wasClickedAfterShareOrMessaging(rawSteps, step) && candidate in GRID_MEDIA_NOUNS) continue
             if (PHOTO_TIMESTAMP_REGEX.containsMatchIn(step.targetLabel)) continue
             if (!isValidVariableCandidate(candidate, normalizedGoal, normalizedAppName)) continue
             if (replacements.any { it.matchedValue == candidate }) continue
@@ -495,7 +497,7 @@ object SkillCache {
                         replacedOrdinalGrid = true
                         SkillStep(ACTION_SELECT_GRID_ITEM, SLOT_ORDINAL, "")
                     } else {
-                        val normLabel = normalizeCommand(step.targetLabel)
+                        val normLabel = normalizeCommand(stripContactDecorations(step.targetLabel))
                         val slot = valueToSlot[normLabel]
                         if (slot != null) {
                             step.copy(targetLabel = slot)
@@ -538,7 +540,7 @@ object SkillCache {
         for (i in steps.indices) {
             val step = steps[i]
             if (step.action != ACTION_CLICK_LABEL) continue
-            val candidate = normalizeCommand(step.targetLabel)
+            val candidate = normalizeCommand(stripContactDecorations(step.targetLabel))
             if (candidate in GENERIC_UI_LABELS || candidate in SHARE_APPS) continue
             if (PHOTO_TIMESTAMP_REGEX.containsMatchIn(step.targetLabel)) continue
             if (!isValidVariableCandidate(candidate, normalizedGoal, normalizedAppName)) continue
@@ -547,6 +549,12 @@ object SkillCache {
             }
         }
         return out.toList()
+    }
+
+    private fun stripContactDecorations(rawLabel: String): String {
+        return NON_ALPHANUMERIC_CONTACT_REGEX.replace(rawLabel, " ")
+            .replace(WHITESPACE_REGEX, " ")
+            .trim()
     }
 
     private fun wasClickedAfterShareOrMessaging(steps: List<SkillStep>, targetStep: SkillStep): Boolean {
@@ -1100,6 +1108,8 @@ object SkillCache {
     private val SHARE_APPS = setOf(
         "whatsapp", "gmail", "messages", "telegram", "instagram", "facebook", "drive", "bluetooth", "photos"
     )
+    private val NON_ALPHANUMERIC_CONTACT_REGEX = Regex("[^\\p{L}\\p{Nd}\\p{M}\\s]")
+    private val GRID_MEDIA_NOUNS = setOf("photo", "photos", "image", "images", "screenshot", "screenshots", "video", "videos")
     private val GENERIC_UI_LABELS = setOf(
         "save", "send", "pay", "delete", "confirm", "cancel", "ok", "next", "done",
         "search", "add", "new", "create", "note", "notes", "back", "close", "open",

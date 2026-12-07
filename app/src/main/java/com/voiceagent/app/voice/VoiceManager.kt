@@ -21,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -640,6 +641,12 @@ class VoiceManager(context: Context) {
             stopSpeakingInternal()
             stopListeningInternal()
 
+            val guardDelayMs = WakeWordManager.remainingHandoffGuardMs(WAKE_HANDOFF_GUARD_MS)
+            if (guardDelayMs > 0L) {
+                delay(guardDelayMs)
+                if (isDestroyed) return@launch
+            }
+
             val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val fastSttEnabled = prefs.getBoolean(KEY_FAST_CLOUD_STT, true)
             val groqKey = prefs.getString(KEY_GROQ_API_KEY, "").orEmpty().trim()
@@ -729,6 +736,9 @@ class VoiceManager(context: Context) {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
             }
             recognizer.startListening(intent)
             Log.d(TAG, "SpeechRecognizer started listening ($localeTag)")
@@ -886,6 +896,7 @@ class VoiceManager(context: Context) {
 
     companion object {
         private const val TAG = "VoiceAgent"
+        private const val WAKE_HANDOFF_GUARD_MS = 300L
         const val LOCALE_EN_IN = "en-IN"
         const val LOCALE_HI_IN = "hi-IN"
         private const val GOOGLE_TTS_ENGINE = "com.google.android.tts"

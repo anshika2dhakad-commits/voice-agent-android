@@ -40,6 +40,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -59,6 +60,9 @@ class FloatingOverlayService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val agentController = AgentController.instance
+
+    @Volatile
+    private var stopAfterNextDone: Boolean = false
 
     private var voiceManager: VoiceManager? = null
     private var wakeWordManager: WakeWordManager? = null
@@ -104,6 +108,20 @@ class FloatingOverlayService : Service() {
                 emergencyStop()
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_STOP_ASSISTANT -> {
+                stopAfterNextDone = true
+                wakeWordManager?.stop()
+                voiceManager?.stopListening()
+                AssistantBarOverlay.hideImmediate()
+                updateVisualState(OverlayVisualState.IDLE, pillText = null)
+                serviceScope.launch {
+                    delay(2800L)
+                    if (isServiceActive && stopAfterNextDone) {
+                        stopAfterNextDone = false
+                        stopSelf()
+                    }
+                }
             }
             ACTION_REFRESH_WAKE_WORD -> {
                 syncWakeWordState()
@@ -402,6 +420,11 @@ class FloatingOverlayService : Service() {
                         voiceManager?.speak(event.text)
                     }
                     is AgentEvent.Done -> {
+                        val shouldStopService = stopAfterNextDone
+                        if (shouldStopService) {
+                            stopAfterNextDone = false
+                            wakeWordManager?.stop()
+                        }
                         updateVisualState(OverlayVisualState.IDLE, pillText = null)
                         AssistantBarOverlay.showSpeaking(
                             context = this@FloatingOverlayService,
@@ -411,13 +434,19 @@ class FloatingOverlayService : Service() {
                         if (vm != null) {
                             vm.speak(event.message) {
                                 AssistantBarOverlay.scheduleAutoDismiss()
-                                if (isServiceActive && visualState == OverlayVisualState.IDLE) {
+                                if (shouldStopService) {
+                                    stopSelf()
+                                } else if (isServiceActive && visualState == OverlayVisualState.IDLE) {
                                     resumeWakeWordIfEnabled()
                                 }
                             }
                         } else {
                             AssistantBarOverlay.scheduleAutoDismiss()
-                            resumeWakeWordIfEnabled()
+                            if (shouldStopService) {
+                                stopSelf()
+                            } else {
+                                resumeWakeWordIfEnabled()
+                            }
                         }
                     }
                     is AgentEvent.Error -> {
@@ -751,6 +780,7 @@ class FloatingOverlayService : Service() {
         private const val CHANNEL_ID = "voice_agent_overlay"
         private const val NOTIFICATION_ID = 1001
         private const val ACTION_STOP = "com.voiceagent.app.ACTION_STOP_OVERLAY"
+        private const val ACTION_STOP_ASSISTANT = "com.voiceagent.app.ACTION_STOP_ASSISTANT"
         private const val ACTION_REFRESH_WAKE_WORD = "com.voiceagent.app.ACTION_REFRESH_WAKE_WORD"
         private const val ACTION_REFRESH_OVERLAY_VISIBILITY =
             "com.voiceagent.app.ACTION_REFRESH_OVERLAY_VISIBILITY"
@@ -803,6 +833,24 @@ class FloatingOverlayService : Service() {
         fun refreshWakeWord(context: Context) {
             if (!_isRunning.value) return
             sendServiceAction(context, ACTION_REFRESH_WAKE_WORD)
+        }
+
+        /**
+         * Stops wake-word listening immediately and stops [FloatingOverlayService] once the
+         * spoken `"Stopping assistant."` confirmation finishes.
+         */
+        fun requestStopAssistant(context: Context) {
+            try {
+                context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_WAKE_WORD_ENABLED, false)
+                    .apply()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed persisting wake_word_enabled=false on stop: ${e.message}")
+            }
+            if (!_isRunning.value) return
+            sendServiceAction(context, ACTION_STOP_ASSISTANT)
         }
 
         private fun sendServiceAction(context: Context, action: String) {
