@@ -88,6 +88,9 @@ class FloatingOverlayService : Service() {
 
         voiceManager = VoiceManager(this)
         wakeWordManager = WakeWordManager(this)
+        AssistantBarOverlay.setOnStopListener {
+            emergencyStop()
+        }
         if (isFloatingIconVisible()) {
             setupOverlayWindow()
         }
@@ -123,6 +126,8 @@ class FloatingOverlayService : Service() {
         wakeWordManager = null
         voiceManager?.destroy()
         voiceManager = null
+        AssistantBarOverlay.setOnStopListener(null)
+        AssistantBarOverlay.hideImmediate()
         removeOverlayWindow()
         super.onDestroy()
     }
@@ -354,12 +359,17 @@ class FloatingOverlayService : Service() {
             agentController.uiState.collect { state ->
                 if (!isServiceActive) return@collect
                 if (state.isRunning) {
+                    val statusMsg = state.shortStatus.ifBlank { "Working..." }
                     updateVisualState(
                         OverlayVisualState.WORKING,
-                        pillText = state.shortStatus.ifBlank { "Working..." }
+                        pillText = statusMsg
                     )
+                    AssistantBarOverlay.updateStatus(statusMsg)
                 } else if (visualState == OverlayVisualState.WORKING && !state.awaitingUserReply) {
                     updateVisualState(OverlayVisualState.IDLE, pillText = null)
+                    if (state.statusText.contains("privacy", ignoreCase = true)) {
+                        AssistantBarOverlay.showPrivacyNotice(this@FloatingOverlayService, state.statusText)
+                    }
                 }
             }
         }
@@ -378,37 +388,61 @@ class FloatingOverlayService : Service() {
                 if (!isServiceActive) return@collect
                 when (event) {
                     is AgentEvent.Speak -> {
+                        AssistantBarOverlay.showSpeaking(
+                            context = this@FloatingOverlayService,
+                            status = event.text
+                        )
                         voiceManager?.speak(event.text)
                     }
                     is AgentEvent.Done -> {
                         updateVisualState(OverlayVisualState.IDLE, pillText = null)
+                        AssistantBarOverlay.showSpeaking(
+                            context = this@FloatingOverlayService,
+                            status = event.message
+                        )
                         val vm = voiceManager
                         if (vm != null) {
                             vm.speak(event.message) {
+                                AssistantBarOverlay.scheduleAutoDismiss()
                                 if (isServiceActive && visualState == OverlayVisualState.IDLE) {
                                     resumeWakeWordIfEnabled()
                                 }
                             }
                         } else {
+                            AssistantBarOverlay.scheduleAutoDismiss()
                             resumeWakeWordIfEnabled()
                         }
                     }
                     is AgentEvent.Error -> {
                         updateVisualState(OverlayVisualState.IDLE, pillText = null)
+                        if (event.message.contains("privacy", ignoreCase = true)) {
+                            AssistantBarOverlay.showPrivacyNotice(this@FloatingOverlayService, event.message)
+                        } else {
+                            AssistantBarOverlay.showSpeaking(
+                                context = this@FloatingOverlayService,
+                                status = event.message
+                            )
+                        }
                         val vm = voiceManager
                         if (vm != null) {
                             vm.speak(event.message) {
+                                AssistantBarOverlay.scheduleAutoDismiss()
                                 if (isServiceActive && visualState == OverlayVisualState.IDLE) {
                                     resumeWakeWordIfEnabled()
                                 }
                             }
                         } else {
+                            AssistantBarOverlay.scheduleAutoDismiss()
                             resumeWakeWordIfEnabled()
                         }
                     }
                     is AgentEvent.AskUser -> {
                         wakeWordManager?.pause()
                         updateVisualState(OverlayVisualState.WORKING, pillText = event.question)
+                        AssistantBarOverlay.showSpeaking(
+                            context = this@FloatingOverlayService,
+                            status = event.question
+                        )
                         voiceManager?.speak(event.question) {
                             if (isServiceActive && agentController.uiState.value.awaitingUserReply) {
                                 listenForReply()
@@ -455,18 +489,42 @@ class FloatingOverlayService : Service() {
         }
         wakeWordManager?.pause()
         updateVisualState(OverlayVisualState.LISTENING, pillText = "Listening...")
+        AssistantBarOverlay.showListening(this, "Listening...")
         vm.startListening(
+            onPartialTranscript = { partial ->
+                if (isServiceActive) {
+                    AssistantBarOverlay.updateLiveTranscript(partial)
+                }
+            },
+            onAudioLevel = { level ->
+                if (isServiceActive) {
+                    AssistantBarOverlay.updateAudioLevel(level)
+                }
+            },
+            onStatusUpdate = { status ->
+                if (isServiceActive) {
+                    updateVisualState(OverlayVisualState.WORKING, pillText = status)
+                    AssistantBarOverlay.updateStatus(status)
+                }
+            },
             onResult = { command ->
                 if (!isServiceActive) return@startListening
                 val apiKey = loadSavedApiKey()
                 val groqApiKey = loadSavedGroqApiKey()
                 updateVisualState(OverlayVisualState.WORKING, pillText = "Thinking...")
+                AssistantBarOverlay.showProcessing(
+                    context = this,
+                    transcript = command,
+                    status = "Thinking..."
+                )
                 agentController.start(apiKey = apiKey, goal = command, groqApiKey = groqApiKey)
             },
             onError = { errorMsg ->
                 if (!isServiceActive) return@startListening
                 Log.w(TAG, "Command listening error: $errorMsg")
                 updateVisualState(OverlayVisualState.IDLE, pillText = null)
+                AssistantBarOverlay.updateStatus(errorMsg)
+                AssistantBarOverlay.scheduleAutoDismiss()
                 resumeWakeWordIfEnabled()
             }
         )
@@ -476,10 +534,32 @@ class FloatingOverlayService : Service() {
         val vm = voiceManager ?: return
         wakeWordManager?.pause()
         updateVisualState(OverlayVisualState.LISTENING, pillText = "Listening for reply...")
+        AssistantBarOverlay.showListening(this, "Listening for reply...")
         vm.startListening(
+            onPartialTranscript = { partial ->
+                if (isServiceActive) {
+                    AssistantBarOverlay.updateLiveTranscript(partial)
+                }
+            },
+            onAudioLevel = { level ->
+                if (isServiceActive) {
+                    AssistantBarOverlay.updateAudioLevel(level)
+                }
+            },
+            onStatusUpdate = { status ->
+                if (isServiceActive) {
+                    updateVisualState(OverlayVisualState.WORKING, pillText = status)
+                    AssistantBarOverlay.updateStatus(status)
+                }
+            },
             onResult = { reply ->
                 if (!isServiceActive) return@startListening
                 updateVisualState(OverlayVisualState.WORKING, pillText = "Resuming...")
+                AssistantBarOverlay.showProcessing(
+                    context = this,
+                    transcript = reply,
+                    status = "Resuming..."
+                )
                 agentController.submitReply(reply)
             },
             onError = { errorMsg ->
@@ -487,6 +567,8 @@ class FloatingOverlayService : Service() {
                 Log.w(TAG, "Reply listening error: $errorMsg")
                 agentController.cancelPendingQuestion("Cancelled ($errorMsg)")
                 updateVisualState(OverlayVisualState.IDLE, pillText = null)
+                AssistantBarOverlay.updateStatus(errorMsg)
+                AssistantBarOverlay.scheduleAutoDismiss()
                 resumeWakeWordIfEnabled()
             }
         )
@@ -498,6 +580,7 @@ class FloatingOverlayService : Service() {
         agentController.stop()
         voiceManager?.stopListening()
         voiceManager?.stopSpeaking()
+        AssistantBarOverlay.hideImmediate()
         updateVisualState(OverlayVisualState.IDLE, pillText = null)
         resumeWakeWordIfEnabled()
     }

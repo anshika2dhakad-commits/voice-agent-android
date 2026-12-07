@@ -1027,6 +1027,9 @@ private fun VoiceAgentScreen(agentController: AgentController) {
             onDeleteSkill = { skillId ->
                 scope.launch(Dispatchers.IO) { SkillCache.deleteSkill(context, skillId) }
             },
+            onClearOneUseSkills = {
+                scope.launch(Dispatchers.IO) { SkillCache.clearOneUseSkills(context) }
+            },
             memories = personalMemories,
             onDeleteMemory = { key ->
                 scope.launch(Dispatchers.IO) { PersonalMemory.forget(context, key) }
@@ -1155,6 +1158,7 @@ private fun MemoryAndShortcutsSection(
     showSkills: Boolean,
     onToggleShowSkills: () -> Unit,
     onDeleteSkill: (String) -> Unit,
+    onClearOneUseSkills: () -> Unit,
     memories: Map<String, String>,
     onDeleteMemory: (String) -> Unit,
     routines: List<CustomRoutine>,
@@ -1212,23 +1216,51 @@ private fun MemoryAndShortcutsSection(
                 }
 
                 if (showSkills) {
+                    val hasOneUseSkills = skills.any { it.useCount <= 1 }
+                    if (hasOneUseSkills) {
+                        OutlinedButton(
+                            onClick = onClearOneUseSkills,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Clear 1-Use Skills")
+                        }
+                    }
                     skills.forEach { skill ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
                                 Text(
                                     text = skill.pattern,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Medium
                                 )
-                                Text(
-                                    text = "${skill.steps.size} steps • used ${skill.useCount}x",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        shape = MaterialTheme.shapes.extraSmall
+                                    ) {
+                                        Text(
+                                            text = "Used ${skill.useCount} times",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = "${skill.steps.size} steps",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                             TextButton(onClick = { onDeleteSkill(skill.id) }) {
                                 Text(text = "Delete")

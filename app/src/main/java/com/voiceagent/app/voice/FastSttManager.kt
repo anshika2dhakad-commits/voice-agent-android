@@ -73,7 +73,9 @@ class FastSttManager(private val context: Context) {
      */
     suspend fun listenAndTranscribe(
         groqApiKey: String,
-        geminiApiKey: String
+        geminiApiKey: String,
+        onAudioLevel: (Float) -> Unit = {},
+        onTranscribing: () -> Unit = {}
     ): FastSttResult = withContext(Dispatchers.IO) {
         val cleanGroqKey = groqApiKey.trim()
         val cleanGeminiKey = geminiApiKey.trim()
@@ -88,7 +90,7 @@ class FastSttManager(private val context: Context) {
         }
 
         val wavBytes = try {
-            recordUtteranceWav()
+            recordUtteranceWav(onAudioLevel)
         } catch (e: CancellationException) {
             return@withContext FastSttResult.Cancelled
         } catch (e: Exception) {
@@ -99,6 +101,8 @@ class FastSttManager(private val context: Context) {
         if (wavBytes == null) {
             return@withContext FastSttResult.NoSpeech("No speech heard")
         }
+
+        onTranscribing()
 
         var lastFailure = "Cloud STT unavailable"
 
@@ -166,7 +170,9 @@ class FastSttManager(private val context: Context) {
         }
     }
 
-    private suspend fun recordUtteranceWav(): ByteArray? {
+    private suspend fun recordUtteranceWav(
+        onAudioLevel: (Float) -> Unit
+    ): ByteArray? {
         val minBufBytes = AudioRecord.getMinBufferSize(
             SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_IN_MONO,
@@ -200,6 +206,7 @@ class FastSttManager(private val context: Context) {
             val startMs = SystemClock.elapsedRealtime()
             var prevChunkMs = startMs
             var lastSpeechMs = startMs
+            var lastUiLevelMs = 0L
             var noiseFloorRms = BASE_SPEECH_RMS_THRESHOLD
 
             while (true) {
@@ -218,6 +225,11 @@ class FastSttManager(private val context: Context) {
                 val now = SystemClock.elapsedRealtime()
                 val chunkElapsedMs = (now - prevChunkMs).coerceIn(1L, 200L)
                 prevChunkMs = now
+                if (now - lastUiLevelMs >= 60L) {
+                    lastUiLevelMs = now
+                    val normalizedLevel = (rms / 2400.0).toFloat().coerceIn(0f, 1f)
+                    onAudioLevel(normalizedLevel)
+                }
 
                 if (!speechStarted && (now - startMs) <= NOISE_CALIBRATION_WINDOW_MS) {
                     noiseFloorRms = (noiseFloorRms * 0.7) + (rms * 0.3)

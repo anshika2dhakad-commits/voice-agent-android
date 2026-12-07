@@ -66,6 +66,8 @@ class VoiceManager(context: Context) {
 
     private var activeOnResult: ((String) -> Unit)? = null
     private var activeOnError: ((String) -> Unit)? = null
+    private var activeOnPartialTranscript: ((String) -> Unit)? = null
+    private var activeOnAudioLevel: ((Float) -> Unit)? = null
 
     private var pendingSpeakText: String? = null
     private var pendingSpeakOnDone: (() -> Unit)? = null
@@ -516,6 +518,9 @@ class VoiceManager(context: Context) {
      * [SpeechRecognizer] (Tier 4).
      */
     fun startListening(
+        onPartialTranscript: (String) -> Unit = {},
+        onAudioLevel: (Float) -> Unit = {},
+        onStatusUpdate: (String) -> Unit = {},
         onResult: (String) -> Unit,
         onError: (String) -> Unit
     ) {
@@ -527,12 +532,26 @@ class VoiceManager(context: Context) {
             val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val fastSttEnabled = prefs.getBoolean(KEY_FAST_CLOUD_STT, true)
             val groqKey = prefs.getString(KEY_GROQ_API_KEY, "").orEmpty().trim()
-            val geminiKey = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty().trim()
+            val geminiKey = com.voiceagent.app.brain.GeminiClient.getConfiguredKeys(appContext)
+                .firstOrNull().orEmpty()
             val hasCloudKey = groqKey.isNotEmpty() || geminiKey.isNotEmpty()
 
             if (fastSttEnabled && hasCloudKey && isDeviceOnline(appContext)) {
                 fastSttJob = mainScope.launch {
-                    when (val result = fastSttManager.listenAndTranscribe(groqKey, geminiKey)) {
+                    when (val result = fastSttManager.listenAndTranscribe(
+                        groqApiKey = groqKey,
+                        geminiApiKey = geminiKey,
+                        onAudioLevel = { level ->
+                            mainHandler.post {
+                                if (!isDestroyed) onAudioLevel(level)
+                            }
+                        },
+                        onTranscribing = {
+                            mainHandler.post {
+                                if (!isDestroyed) onStatusUpdate("Transcribing...")
+                            }
+                        }
+                    )) {
                         is FastSttResult.Success -> {
                             if (!isDestroyed) {
                                 onResult(result.text)
@@ -550,7 +569,12 @@ class VoiceManager(context: Context) {
                                 "FastStt cloud tiers failed (${result.reason}); falling back to Android SpeechRecognizer"
                             )
                             if (!isDestroyed) {
-                                startAndroidSpeechRecognizer(onResult, onError)
+                                startAndroidSpeechRecognizer(
+                                    onPartialTranscript = onPartialTranscript,
+                                    onAudioLevel = onAudioLevel,
+                                    onResult = onResult,
+                                    onError = onError
+                                )
                             }
                         }
                     }
@@ -558,11 +582,18 @@ class VoiceManager(context: Context) {
                 return@launch
             }
 
-            startAndroidSpeechRecognizer(onResult, onError)
+            startAndroidSpeechRecognizer(
+                onPartialTranscript = onPartialTranscript,
+                onAudioLevel = onAudioLevel,
+                onResult = onResult,
+                onError = onError
+            )
         }
     }
 
     private fun startAndroidSpeechRecognizer(
+        onPartialTranscript: (String) -> Unit = {},
+        onAudioLevel: (Float) -> Unit = {},
         onResult: (String) -> Unit,
         onError: (String) -> Unit
     ) {
@@ -575,6 +606,8 @@ class VoiceManager(context: Context) {
 
         activeOnResult = onResult
         activeOnError = onError
+        activeOnPartialTranscript = onPartialTranscript
+        activeOnAudioLevel = onAudioLevel
 
         try {
             val recognizer = getOrCreateRecognizer()
@@ -583,7 +616,7 @@ class VoiceManager(context: Context) {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, LOCALE_EN_IN)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, LOCALE_EN_IN)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             }
             recognizer.startListening(intent)
             Log.d(TAG, "SpeechRecognizer started listening (en-IN)")
@@ -646,10 +679,24 @@ class VoiceManager(context: Context) {
         created.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) = Unit
             override fun onBeginningOfSpeech() = Unit
-            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onRmsChanged(rmsdB: Float) {
+                val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                val levelCb = activeOnAudioLevel ?: return
+                mainHandler.post { levelCb.invoke(normalized) }
+            }
             override fun onBufferReceived(buffer: ByteArray?) = Unit
             override fun onEndOfSpeech() = Unit
-            override fun onPartialResults(partialResults: Bundle?) = Unit
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partial = partialResults
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+                if (partial.isNotEmpty()) {
+                    val partialCb = activeOnPartialTranscript ?: return
+                    mainHandler.post { partialCb.invoke(partial) }
+                }
+            }
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
 
             override fun onError(error: Int) {
@@ -682,6 +729,8 @@ class VoiceManager(context: Context) {
     private fun clearRecognizerCallbacks() {
         activeOnResult = null
         activeOnError = null
+        activeOnPartialTranscript = null
+        activeOnAudioLevel = null
     }
 
     private fun mapSpeechError(error: Int): String {

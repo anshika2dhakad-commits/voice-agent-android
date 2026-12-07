@@ -749,6 +749,77 @@ class ActionExecutor(
     }
 
     /**
+     * Selects the Nth visible media/grid item (`"1"`, `"2"`, ..., `"last"`) in galleries/lists,
+     * falling back to physical tap if needed.
+     */
+    fun selectGridItem(ordinalToken: String): Boolean {
+        val root = service.getActiveRootSafe() ?: return false
+        val normalized = ordinalToken.trim().lowercase()
+        val metrics = service.resources.displayMetrics
+        val minSizePx = (44f * metrics.density).toInt()
+        val topToolbarCutoff = (metrics.heightPixels * 0.12f).toInt()
+        val bottomBarCutoff = (metrics.heightPixels * 0.92f).toInt()
+
+        val candidates = mutableListOf<Pair<Rect, AccessibilityNodeInfo>>()
+        fun scan(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > MAX_SCROLL_SEARCH_DEPTH) return
+            if (node.isVisibleToUser) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                val desc = node.contentDescription?.toString().orEmpty()
+                val text = node.text?.toString().orEmpty()
+                val className = node.className?.toString().orEmpty()
+                val isMediaDesc = MEDIA_ITEM_DESC_REGEX.containsMatchIn(desc) ||
+                    MEDIA_ITEM_DESC_REGEX.containsMatchIn(text)
+                val isGridCellBounds = rect.width() >= minSizePx &&
+                    rect.height() >= minSizePx &&
+                    rect.top >= topToolbarCutoff &&
+                    rect.bottom <= bottomBarCutoff &&
+                    (node.isClickable || className.contains("ImageView", ignoreCase = true)) &&
+                    rect.width() < (metrics.widthPixels * 0.9f)
+                if (isMediaDesc || isGridCellBounds) {
+                    val alreadyCovered = candidates.any { (existingRect, _) ->
+                        existingRect.contains(rect) || rect.contains(existingRect)
+                    }
+                    if (!alreadyCovered) {
+                        candidates.add(rect to node)
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                scan(node.getChild(i), depth + 1)
+            }
+        }
+
+        return try {
+            scan(root, depth = 0)
+            if (candidates.isEmpty()) {
+                Log.w(TAG, "selectGridItem('$ordinalToken'): no grid/media items found")
+                return false
+            }
+            candidates.sortWith(compareBy<Pair<Rect, AccessibilityNodeInfo>>({ it.first.top / 40 }, { it.first.left }))
+            val targetIndex = when (normalized) {
+                "last" -> candidates.lastIndex
+                "latest", "first", "1st" -> 0
+                else -> (normalized.toIntOrNull()?.minus(1)) ?: 0
+            }
+            if (targetIndex !in candidates.indices) {
+                Log.w(TAG, "selectGridItem('$ordinalToken'): index $targetIndex out of bounds (${candidates.size} items)")
+                return false
+            }
+            val (rect, node) = candidates[targetIndex]
+            val clickable = findClickableTarget(node) ?: findClickableDescendant(node, 0)
+            if (clickable != null && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return true
+            }
+            tapAt(rect.centerX().toFloat(), rect.centerY().toFloat())
+        } catch (e: Exception) {
+            Log.e(TAG, "selectGridItem('$ordinalToken') failed", e)
+            false
+        }
+    }
+
+    /**
      * Scrolls the first visible scrollable container in [direction] ("down"/"forward" or "up"/"backward").
      */
     fun scroll(direction: String): Boolean {
@@ -1040,5 +1111,9 @@ class ActionExecutor(
         private const val DRAG_GESTURE_DURATION_MS = 400L
         private const val SWIPE_GESTURE_DURATION_MS = 220L
         private val LEADING_CONNECTOR_REGEX = Regex("^(?:and|then)\\b\\s*|^,\\s*", RegexOption.IGNORE_CASE)
+        private val MEDIA_ITEM_DESC_REGEX = Regex(
+            "(?:photo|image|video|screenshot)\\s+(?:taken|created|from)|^img[_-]|^vid[_-]",
+            RegexOption.IGNORE_CASE
+        )
     }
 }
