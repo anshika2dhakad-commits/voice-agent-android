@@ -1841,11 +1841,7 @@ class AgentController(
     }
 
     private fun isRefusalReply(reply: String): Boolean {
-        val normalized = reply.trim().lowercase().replace(Regex("[.!?,]+$"), "").trim()
-        if (normalized in REFUSAL_PHRASES) {
-            return true
-        }
-        return REFUSAL_PREFIXES.any { prefix -> normalized.startsWith(prefix) }
+        return isRefusalReplyNormalized(reply)
     }
 
     private fun isAffirmativeReply(reply: String): Boolean {
@@ -2003,7 +1999,19 @@ class AgentController(
             "don't do it",
             "dont do it",
             "never mind",
-            "nevermind"
+            "nevermind",
+            "nahi",
+            "nahin",
+            "na",
+            "mat karo",
+            "rehne do",
+            "ruko",
+            "band karo",
+            "cancel karo",
+            "नहीं",
+            "मत करो",
+            "रुक जाओ",
+            "रहने दो"
         )
 
         private val REFUSAL_PREFIXES = listOf(
@@ -2017,7 +2025,21 @@ class AgentController(
             "stop ",
             "don't ",
             "dont ",
-            "never mind"
+            "never mind",
+            "nahi,",
+            "nahi ",
+            "nahin,",
+            "nahin ",
+            "na,",
+            "na ",
+            "mat ",
+            "rehne do",
+            "ruko",
+            "band karo",
+            "नहीं,",
+            "नहीं ",
+            "मत ",
+            "रुक "
         )
 
         private val AFFIRMATIVE_PHRASES = setOf(
@@ -2027,7 +2049,22 @@ class AgentController(
             "yeah",
             "yep",
             "yup",
+            "haan",
+            "ha",
             "haa",
+            "ji",
+            "hanji",
+            "theek hai",
+            "thik hai",
+            "kar do",
+            "bhej do",
+            "chalo",
+            "हाँ",
+            "हां",
+            "जी",
+            "कर दो",
+            "भेज दो",
+            "ठीक है",
             "ok",
             "okay",
             "confirm",
@@ -2047,7 +2084,25 @@ class AgentController(
             "ya ",
             "yeah ",
             "yep ",
+            "haan,",
+            "haan ",
+            "ha ",
             "haa ",
+            "ji ",
+            "hanji ",
+            "theek hai",
+            "thik hai",
+            "kar do",
+            "bhej do",
+            "chalo ",
+            "हाँ,",
+            "हाँ ",
+            "हां,",
+            "हां ",
+            "जी ",
+            "कर दो",
+            "भेज दो",
+            "ठीक है",
             "ok,",
             "ok ",
             "okay,",
@@ -2063,11 +2118,22 @@ class AgentController(
          * Pure classifier checking whether a short confirmation reply is affirmative.
          */
         internal fun isAffirmativeReplyNormalized(reply: String): Boolean {
-            val normalized = reply.trim().lowercase().replace(Regex("[.!?,]+$"), "").trim()
+            val normalized = reply.trim().lowercase().replace(Regex("[.!?,।]+$"), "").trim()
             if (normalized in AFFIRMATIVE_PHRASES) {
                 return true
             }
             return AFFIRMATIVE_PREFIXES.any { prefix -> normalized.startsWith(prefix) }
+        }
+
+        /**
+         * Pure classifier checking whether a short confirmation reply is negative/cancel.
+         */
+        internal fun isRefusalReplyNormalized(reply: String): Boolean {
+            val normalized = reply.trim().lowercase().replace(Regex("[.!?,।]+$"), "").trim()
+            if (normalized in REFUSAL_PHRASES) {
+                return true
+            }
+            return REFUSAL_PREFIXES.any { prefix -> normalized.startsWith(prefix) }
         }
 
         private val FINAL_CONFIRMED_ACTION_REGEX = Regex(

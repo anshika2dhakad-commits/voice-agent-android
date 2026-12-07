@@ -2,6 +2,7 @@ package com.voiceagent.app.memory
 
 import android.content.Context
 import android.util.Log
+import com.voiceagent.app.brain.MultilingualNormalizer
 import com.voiceagent.app.utils.FileLogger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -680,26 +681,16 @@ object SkillCache {
     }
 
     private fun restoreOriginalCasing(cleanedLower: String, originalCommand: String): String {
-        val regex = Regex("(?<![A-Za-z0-9])${Regex.escape(cleanedLower)}(?![A-Za-z0-9])", RegexOption.IGNORE_CASE)
+        val regex = Regex(
+            "(?<![\\p{L}\\p{Nd}])${Regex.escape(cleanedLower)}(?![\\p{L}\\p{Nd}])",
+            RegexOption.IGNORE_CASE
+        )
         val match = regex.find(originalCommand)
         return match?.value?.trim()?.takeIf { it.isNotEmpty() } ?: cleanedLower
     }
 
     internal fun normalizeOrdinalToken(raw: String): String {
-        return when (raw.trim().lowercase(Locale.ROOT)) {
-            "first", "1st", "one", "1", "latest" -> "1"
-            "second", "2nd", "two", "2" -> "2"
-            "third", "3rd", "three", "3" -> "3"
-            "fourth", "4th", "four", "4" -> "4"
-            "fifth", "5th", "five", "5" -> "5"
-            "sixth", "6th", "six", "6" -> "6"
-            "seventh", "7th", "seven", "7" -> "7"
-            "eighth", "8th", "eight", "8" -> "8"
-            "ninth", "9th", "nine", "9" -> "9"
-            "tenth", "10th", "ten", "10" -> "10"
-            "last" -> "last"
-            else -> raw.trim()
-        }
+        return MultilingualNormalizer.normalizeOrdinalToken(raw)
     }
 
     internal fun computeTokenJaccard(a: String, b: String): Double {
@@ -758,12 +749,14 @@ object SkillCache {
     }
 
     /**
-     * Normalizes commands: lowercase, strip punctuation, remove polite/filler words, collapse spaces.
+     * Normalizes commands across English, Hindi, and Hinglish: canonicalizes equivalent intent words,
+     * lowercases, strips punctuation, removes polite/filler words, and collapses spaces.
      */
     internal fun normalizeCommand(raw: String): String {
-        var cleaned = raw.trim()
+        val canonical = MultilingualNormalizer.canonicalizeIntent(raw)
+        var cleaned = canonical.trim()
             .lowercase(Locale.ROOT)
-            .replace(Regex("[,\\.!?;:\"'₹]+"), " ")
+            .replace(Regex("[,\\.!?;:\"'₹।]+"), " ")
             .replace(WHITESPACE_REGEX, " ")
             .trim()
         cleaned = POLITE_STRIP_REGEX.replace(cleaned, " ")
@@ -1078,19 +1071,19 @@ object SkillCache {
     )
     private val SEARCH_INTENT_REGEX = Regex("\\b(search|find|look\\s+up)\\b", RegexOption.IGNORE_CASE)
     private val POLITE_STRIP_REGEX = Regex(
-        "\\b(?:please|can\\s+you|could\\s+you|would\\s+you|hey\\s+jarvis|ok\\s+jarvis|jarvis|hey|for\\s+me|kindly)\\b",
+        "\\b(?:please|can\\s+you|could\\s+you|would\\s+you|hey\\s+jarvis|ok\\s+jarvis|jarvis|hey|for\\s+me|kindly|kripaya|zara)\\b|कृपया|जरा",
         RegexOption.IGNORE_CASE
     )
 
     private const val OPTIONAL_FILLER_PREFIX_REGEX =
-        "(?:(?:please|kindly|just|for|the|a|an|my|this|that|rupees|rupee|rs|inr)\\s+)*"
+        "(?:(?:please|kindly|just|for|the|a|an|my|this|that|rupees|rupee|rs|inr|ko|को)\\s+)*"
     private const val OPTIONAL_FILLER_SUFFIX_REGEX =
         "(?:\\s+(?:please|kindly|rupees|rupee|rs|inr))*"
 
     private val ARTICLE_FILLER_WORDS = setOf("please", "kindly", "hey", "the", "a", "an", "my")
     private val OPTIONAL_CONNECTOR_TOKENS = setOf(
         "please", "kindly", "just", "for", "the", "a", "an", "my", "this", "that", "and", "then",
-        "rupees", "rupee", "rs", "inr"
+        "rupees", "rupee", "rs", "inr", "aur", "और"
     )
     private val POLITE_AND_FILLER_WORDS = setOf(
         "please", "kindly", "just", "rupees", "rupee", "rs", "inr", "for", "the", "a", "an", "my", "hey"

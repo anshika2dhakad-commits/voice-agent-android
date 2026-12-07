@@ -97,6 +97,7 @@ object AgentPrompts {
         - For "done", briefly state what was actually accomplished for the user's goal.
         - Check Recent Notes & User Memory FIRST before opening Clock, Calendar, or other apps—if the user asks about a saved schedule, reminder, or personal fact found there, answer immediately with `done`.
         - Always strictly obey the user's latest reply. Never assume a condition changed unless the screen or user explicitly confirms it.
+        - Understand English, Hindi (Devanagari), and Hinglish commands fluently. Match the user's language in your "done" and "ask_user" spoken messages: reply in natural English for English commands, natural Hinglish/Hindi (written in Devanagari if Hindi or clean conversational Hinglish/Hindi) for Hindi/Hinglish commands. Always keep action "label" values matching the EXACT text visible on screen.
     """.trimIndent()
 
     /**

@@ -15,6 +15,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
+import com.voiceagent.app.brain.MultilingualNormalizer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,8 +41,29 @@ data class VoiceOption(
 )
 
 /**
- * Coordinates Android native SpeechRecognizer (en-IN) and TextToSpeech with Google TTS preference,
- * 4 distinct Indian/Hindi voice slots, main-thread affinity, and self-hearing prevention.
+ * Speech recognizer locale preference under Voice & Wake Word settings.
+ */
+enum class SpeechLanguageMode(
+    val prefValue: String,
+    val label: String,
+    val recognizerLocaleTag: String
+) {
+    AUTO_HINGLISH("auto_hinglish", "Auto / Hinglish (en-IN)", "en-IN"),
+    HINDI("hi_in", "Hindi (hi-IN)", "hi-IN"),
+    ENGLISH("en_in", "English (en-IN)", "en-IN");
+
+    companion object {
+        fun fromPref(raw: String?): SpeechLanguageMode {
+            val clean = raw.orEmpty().trim().lowercase()
+            return entries.firstOrNull { it.prefValue == clean } ?: AUTO_HINGLISH
+        }
+    }
+}
+
+/**
+ * Coordinates Android native SpeechRecognizer (`en-IN` / `hi-IN`) and dual-voice TextToSpeech
+ * with Google TTS preference, automatic English/Hindi voice switching, main-thread affinity,
+ * and self-hearing prevention.
  */
 class VoiceManager(context: Context) {
 
@@ -62,6 +84,8 @@ class VoiceManager(context: Context) {
     private var isTtsReady = false
     private var isDestroyed = false
     private var activeVoiceName: String = ""
+    private var activeEnVoiceName: String = ""
+    private var activeHiVoiceName: String = ""
     private var activeEngineLabel: String = "Google TTS"
 
     private var activeOnResult: ((String) -> Unit)? = null
@@ -188,13 +212,48 @@ class VoiceManager(context: Context) {
     }
 
     /**
-     * Persists [voiceName] in SharedPreferences and applies it immediately to [TextToSpeech].
+     * Persists [voiceName] as the preferred voice for its locale (or English by default)
+     * and applies it immediately to [TextToSpeech].
      */
     fun setVoiceByName(voiceName: String) {
         val cleanName = voiceName.trim()
         if (cleanName.isEmpty()) return
 
-        saveVoiceName(cleanName)
+        val isHindiVoice = _availableVoices.value
+            .firstOrNull { it.name == cleanName }
+            ?.localeTag
+            ?.startsWith("hi", ignoreCase = true) == true
+        if (isHindiVoice) {
+            setHindiVoiceByName(cleanName)
+        } else {
+            setEnglishVoiceByName(cleanName)
+        }
+    }
+
+    /**
+     * Persists [voiceName] as the preferred Indian English (`en-IN`) voice.
+     */
+    fun setEnglishVoiceByName(voiceName: String) {
+        val cleanName = voiceName.trim()
+        if (cleanName.isEmpty()) return
+        activeEnVoiceName = cleanName
+        saveVoiceName(cleanName, KEY_SELECTED_EN_VOICE)
+        saveVoiceName(cleanName, KEY_SELECTED_VOICE)
+        mainScope.launch {
+            if (!isDestroyed) {
+                applyVoiceInternal(cleanName)
+            }
+        }
+    }
+
+    /**
+     * Persists [voiceName] as the preferred Hindi (`hi-IN`) voice.
+     */
+    fun setHindiVoiceByName(voiceName: String) {
+        val cleanName = voiceName.trim()
+        if (cleanName.isEmpty()) return
+        activeHiVoiceName = cleanName
+        saveVoiceName(cleanName, KEY_SELECTED_HI_VOICE)
         mainScope.launch {
             if (!isDestroyed) {
                 applyVoiceInternal(cleanName)
@@ -209,16 +268,20 @@ class VoiceManager(context: Context) {
         if (!option.isInstalled || option.name.isBlank()) {
             return false
         }
-        saveVoiceName(option.name)
+        val isHindi = option.localeTag.startsWith("hi", ignoreCase = true)
+        if (isHindi) {
+            activeHiVoiceName = option.name
+            saveVoiceName(option.name, KEY_SELECTED_HI_VOICE)
+        } else {
+            activeEnVoiceName = option.name
+            saveVoiceName(option.name, KEY_SELECTED_EN_VOICE)
+            saveVoiceName(option.name, KEY_SELECTED_VOICE)
+        }
         mainScope.launch {
             if (isDestroyed) return@launch
             applyVoiceInternal(option.name)
-            val sample = if (option.localeTag.startsWith("hi", ignoreCase = true)) {
-                PREVIEW_PHRASE_HI
-            } else {
-                PREVIEW_PHRASE_EN
-            }
-            speakInternal(sample, onDone = null)
+            val sample = if (isHindi) PREVIEW_PHRASE_HI else PREVIEW_PHRASE_EN
+            speakInternal(sample, onDone = null, overrideVoiceName = option.name)
         }
         return true
     }
@@ -385,14 +448,38 @@ class VoiceManager(context: Context) {
     }
 
     private fun applySavedVoiceInternal() {
-        val savedName = getSavedVoiceName(appContext)
-        if (savedName.isNotEmpty() && applyVoiceInternal(savedName)) {
-            return
-        }
+        val options = _availableVoices.value
+        val legacySaved = getSavedVoiceName(appContext)
+        val savedEn = getSavedEnglishVoiceName(appContext)
+        val savedHi = getSavedHindiVoiceName(appContext)
 
-        val firstInstalled = _availableVoices.value.firstOrNull { it.isInstalled && it.name.isNotEmpty() }
-        if (firstInstalled != null) {
-            applyVoiceInternal(firstInstalled.name)
+        val defaultEn = options.firstOrNull {
+            it.isInstalled && it.name.isNotEmpty() && it.localeTag == LOCALE_EN_IN
+        }
+        val legacyEn = legacySaved.takeIf { name ->
+            options.any { it.name == name && it.isInstalled && it.localeTag == LOCALE_EN_IN }
+        }.orEmpty()
+        activeEnVoiceName = savedEn.takeIf { name ->
+            options.any { it.name == name && it.isInstalled }
+        } ?: legacyEn.ifEmpty { defaultEn?.name.orEmpty() }
+
+        val defaultHi = options.firstOrNull {
+            it.isInstalled && it.name.isNotEmpty() && it.localeTag == LOCALE_HI_IN
+        }
+        val legacyHi = legacySaved.takeIf { name ->
+            options.any { it.name == name && it.isInstalled && it.localeTag == LOCALE_HI_IN }
+        }.orEmpty()
+        activeHiVoiceName = savedHi.takeIf { name ->
+            options.any { it.name == name && it.isInstalled }
+        } ?: legacyHi.ifEmpty { defaultHi?.name.orEmpty() }
+
+        val initial = activeEnVoiceName.ifEmpty {
+            activeHiVoiceName.ifEmpty {
+                options.firstOrNull { it.isInstalled && it.name.isNotEmpty() }?.name.orEmpty()
+            }
+        }
+        if (initial.isNotEmpty()) {
+            applyVoiceInternal(initial)
         }
     }
 
@@ -439,14 +526,14 @@ class VoiceManager(context: Context) {
         }
     }
 
-    private fun saveVoiceName(voiceName: String) {
+    private fun saveVoiceName(voiceName: String, key: String = KEY_SELECTED_VOICE) {
         try {
             appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .putString(KEY_SELECTED_VOICE, voiceName)
+                .putString(key, voiceName)
                 .apply()
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to save selected voice", e)
+            Log.e(TAG, "Failed to save selected voice ($key)", e)
         }
     }
 
@@ -483,7 +570,11 @@ class VoiceManager(context: Context) {
         }
     }
 
-    private fun speakInternal(text: String, onDone: (() -> Unit)?) {
+    private fun speakInternal(
+        text: String,
+        onDone: (() -> Unit)?,
+        overrideVoiceName: String? = null
+    ) {
         val tts = textToSpeech
         if (tts == null) {
             Log.w(TAG, "TextToSpeech unavailable for speak('$text')")
@@ -492,9 +583,29 @@ class VoiceManager(context: Context) {
         }
 
         try {
-            if (activeVoiceName.isNotEmpty() && tts.voice?.name != activeVoiceName) {
-                applyVoiceInternal(activeVoiceName)
+            if (!overrideVoiceName.isNullOrBlank()) {
+                if (tts.voice?.name != overrideVoiceName) {
+                    applyVoiceInternal(overrideVoiceName)
+                }
+            } else {
+                val speechMode = getSpeechLanguageMode(appContext)
+                val targetLocaleTag = resolveTtsLocaleForUtterance(text, speechMode)
+                val targetVoiceName = if (targetLocaleTag == LOCALE_HI_IN) {
+                    activeHiVoiceName
+                } else {
+                    activeEnVoiceName
+                }
+
+                val appliedNamed = targetVoiceName.isNotEmpty() &&
+                    (tts.voice?.name == targetVoiceName || applyVoiceInternal(targetVoiceName))
+                if (!appliedNamed) {
+                    val desiredLang = if (targetLocaleTag == LOCALE_HI_IN) "hi" else "en"
+                    if (!tts.voice?.locale?.language.equals(desiredLang, ignoreCase = true)) {
+                        tts.language = Locale.forLanguageTag(targetLocaleTag)
+                    }
+                }
             }
+
             val utteranceId = UUID.randomUUID().toString()
             utteranceCallbacks.clear()
             if (onDone != null) {
@@ -611,15 +722,16 @@ class VoiceManager(context: Context) {
 
         try {
             val recognizer = getOrCreateRecognizer()
+            val localeTag = getSpeechLanguageMode(appContext).recognizerLocaleTag
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, LOCALE_EN_IN)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, LOCALE_EN_IN)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             }
             recognizer.startListening(intent)
-            Log.d(TAG, "SpeechRecognizer started listening (en-IN)")
+            Log.d(TAG, "SpeechRecognizer started listening ($localeTag)")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start SpeechRecognizer", e)
             val errCb = activeOnError
@@ -774,12 +886,16 @@ class VoiceManager(context: Context) {
 
     companion object {
         private const val TAG = "VoiceAgent"
-        private const val LOCALE_EN_IN = "en-IN"
+        const val LOCALE_EN_IN = "en-IN"
+        const val LOCALE_HI_IN = "hi-IN"
         private const val GOOGLE_TTS_ENGINE = "com.google.android.tts"
         private const val PREVIEW_PHRASE_EN = "Hello, I am Jarvis, your personal voice assistant."
-        private const val PREVIEW_PHRASE_HI = "Namaste, main Jarvis hoon, aapka voice assistant."
+        private const val PREVIEW_PHRASE_HI = "नमस्ते, मैं जार्विस हूँ, आपका वॉइस असिस्टेंट।"
         private const val PREFS_NAME = "voice_agent_prefs"
         private const val KEY_SELECTED_VOICE = "selected_voice_name"
+        private const val KEY_SELECTED_EN_VOICE = "selected_en_voice_name"
+        private const val KEY_SELECTED_HI_VOICE = "selected_hi_voice_name"
+        private const val KEY_SPEECH_LANGUAGE_MODE = "speech_language_mode"
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"
         private const val KEY_GROQ_API_KEY = "groq_api_key"
         private const val KEY_FAST_CLOUD_STT = "fast_cloud_stt_enabled"
@@ -789,15 +905,73 @@ class VoiceManager(context: Context) {
         private val HI_IN_FEMALE_TOKENS = listOf("hia", "hic", "hid", "cfn", "female")
         private val HI_IN_MALE_TOKENS = listOf("hie", "male")
 
+        /**
+         * Selects `"hi-IN"` when [text] contains Devanagari script or when [speechLanguageMode]
+         * is explicitly set to Hindi-only; otherwise returns `"en-IN"`.
+         */
+        fun resolveTtsLocaleForUtterance(
+            text: String,
+            speechLanguageMode: SpeechLanguageMode = SpeechLanguageMode.AUTO_HINGLISH
+        ): String {
+            if (MultilingualNormalizer.containsDevanagari(text)) {
+                return LOCALE_HI_IN
+            }
+            return if (speechLanguageMode == SpeechLanguageMode.HINDI) {
+                LOCALE_HI_IN
+            } else {
+                LOCALE_EN_IN
+            }
+        }
+
+        fun getSpeechLanguageMode(context: Context): SpeechLanguageMode {
+            return try {
+                val raw = context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(KEY_SPEECH_LANGUAGE_MODE, SpeechLanguageMode.AUTO_HINGLISH.prefValue)
+                SpeechLanguageMode.fromPref(raw)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to read speech language mode: ${e.message}")
+                SpeechLanguageMode.AUTO_HINGLISH
+            }
+        }
+
+        fun setSpeechLanguageMode(context: Context, mode: SpeechLanguageMode) {
+            try {
+                context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_SPEECH_LANGUAGE_MODE, mode.prefValue)
+                    .apply()
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to save speech language mode", e)
+            }
+        }
+
         fun getSavedVoiceName(context: Context): String {
+            return getSavedEnglishVoiceName(context)
+        }
+
+        fun getSavedEnglishVoiceName(context: Context): String {
+            return try {
+                val prefs = context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val enVoice = prefs.getString(KEY_SELECTED_EN_VOICE, "").orEmpty().trim()
+                enVoice.ifEmpty { prefs.getString(KEY_SELECTED_VOICE, "").orEmpty().trim() }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to read saved English voice name", e)
+                ""
+            }
+        }
+
+        fun getSavedHindiVoiceName(context: Context): String {
             return try {
                 context.applicationContext
                     .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    .getString(KEY_SELECTED_VOICE, "")
+                    .getString(KEY_SELECTED_HI_VOICE, "")
                     .orEmpty()
                     .trim()
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to read saved voice name", e)
+                Log.e(TAG, "Failed to read saved Hindi voice name", e)
                 ""
             }
         }

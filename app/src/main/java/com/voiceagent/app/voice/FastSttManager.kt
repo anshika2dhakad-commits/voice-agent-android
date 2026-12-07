@@ -334,7 +334,6 @@ class FastSttManager(private val context: Context) {
                 wavBytes.toRequestBody(WAV_MEDIA_TYPE)
             )
             .addFormDataPart("model", model)
-            .addFormDataPart("language", "en")
             .addFormDataPart("response_format", "json")
         if (promptHint.isNotEmpty()) {
             requestBodyBuilder.addFormDataPart("prompt", promptHint)
@@ -577,14 +576,14 @@ class FastSttManager(private val context: Context) {
     private fun buildWhisperPromptHint(): String {
         val seenLower = HashSet<String>()
         val selected = mutableListOf<String>()
-        var totalChars = 0
+        var totalChars = MULTILINGUAL_WHISPER_PROMPT_PREFIX.length
 
         fun tryAppendTerm(rawTerm: String): Boolean {
             val clean = rawTerm.trim().replace(Regex("[,\\r\\n]+"), " ").replace(Regex("\\s+"), " ").trim()
             if (clean.length < 2) return true
             val key = clean.lowercase()
             if (!seenLower.add(key)) return true
-            val separatorLen = if (selected.isEmpty()) 0 else 2
+            val separatorLen = 2
             if (totalChars + separatorLen + clean.length > MAX_WHISPER_PROMPT_CHARS) {
                 return false
             }
@@ -612,7 +611,11 @@ class FastSttManager(private val context: Context) {
             if (!tryAppendTerm(contactName)) break
         }
 
-        return selected.joinToString(", ")
+        return if (selected.isEmpty()) {
+            MULTILINGUAL_WHISPER_PROMPT_PREFIX
+        } else {
+            "$MULTILINGUAL_WHISPER_PROMPT_PREFIX ${selected.joinToString(", ")}"
+        }
     }
 
     private fun loadCachedContactNames(): List<String> {
@@ -689,9 +692,11 @@ class FastSttManager(private val context: Context) {
         private const val MAX_ADAPTIVE_THRESHOLD = 1_800.0
         private const val MIN_SPEECH_DURATION_MS = 100L
         private const val MIN_VALID_PCM_BYTES = 3_200 // >= 100ms of 16kHz 16-bit mono audio
-        private const val MAX_WHISPER_PROMPT_CHARS = 195
+        private const val MAX_WHISPER_PROMPT_CHARS = 380
         private const val MAX_PROMPT_CONTACTS = 25
         private const val CONTACT_CACHE_TTL_MS = 10 * 60_000L
+        private const val MULTILINGUAL_WHISPER_PROMPT_PREFIX =
+            "Android voice commands in English, Hindi, and Hinglish: open WhatsApp, call Anshika on speaker, screenshot lekar Anshu ko bhejo, scroll down, show numbers, haan, nahi."
         private val DEFAULT_WHISPER_APP_HINTS = listOf("Khatabook", "WhatsApp", "Keep Notes", "Photos")
 
         private const val GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
@@ -702,7 +707,7 @@ class FastSttManager(private val context: Context) {
         private const val GEMINI_AUDIO_URL =
             "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_AUDIO_MODEL:generateContent"
         private const val GEMINI_TRANSCRIBE_PROMPT =
-            "Transcribe this voice command verbatim. Output only the spoken words, nothing else."
+            "Transcribe this voice command verbatim in its original English, Hindi (Devanagari), or Hinglish words. Output only the spoken words, nothing else."
 
         private val WAV_MEDIA_TYPE = "audio/wav".toMediaType()
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()

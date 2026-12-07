@@ -163,7 +163,11 @@ class LocalCommandRouter {
         handleDoNotDisturb(lower, service)?.let { return it }
         handleOfflineInfo(lower, service)?.let { return it }
 
-        val isMultiStep = lower.contains(" and ") || lower.contains(" then ") || lower.contains(",")
+        val isMultiStep = lower.contains(" and ") ||
+            lower.contains(" then ") ||
+            lower.contains(" aur ") ||
+            lower.contains(" और ") ||
+            lower.contains(",")
 
         if (!isMultiStep) {
             handleLayer1(command, lower, service)?.let { return it }
@@ -437,7 +441,7 @@ class LocalCommandRouter {
         lower: String,
         service: AgentAccessibilityService
     ): RouteResult? {
-        if (BACK_PHRASES.contains(lower)) {
+        if (isBackCommand(lower)) {
             return if (service.executeAction { pressBack() }) {
                 RouteResult.Handled("Navigated back.")
             } else {
@@ -1170,11 +1174,7 @@ class LocalCommandRouter {
         original: String,
         service: AgentAccessibilityService
     ): RouteResult? {
-        val match = OPEN_APP_REGEX.matchEntire(original.trim()) ?: return null
-        val appName = match.groupValues[1].trim()
-        if (appName.isEmpty()) {
-            return null
-        }
+        val appName = parseOpenAppTarget(original) ?: return null
         val opened = service.executeAction { openApp(appName) }
         return if (opened) {
             RouteResult.Handled("Opened $appName.")
@@ -1235,8 +1235,7 @@ class LocalCommandRouter {
             )
         }
 
-        if (lower == "scroll down" || lower == "scroll up") {
-            val direction = if (lower.endsWith("up")) "up" else "down"
+        parseSingleScrollDirection(lower)?.let { direction ->
             val ok = service.executeAction { scroll(direction) }
             return if (ok) {
                 service.invalidateUiCache()
@@ -1351,7 +1350,31 @@ class LocalCommandRouter {
         original: String,
         service: AgentAccessibilityService
     ): RouteResult {
-        val openMatch = OPEN_APP_REGEX.matchEntire(original.trim()) ?: return RouteResult.NotHandled
+        val trimmed = original.trim()
+        val hinglishMultiMatch = OPEN_APP_HINGLISH_MULTI_REGEX.matchEntire(trimmed)
+        if (hinglishMultiMatch != null) {
+            val appCandidate = hinglishMultiMatch.groupValues[1].trim()
+            val rest = hinglishMultiMatch.groupValues[2].trim()
+            if (appCandidate.isNotEmpty()) {
+                val prefixMatch = service.actionExecutor.openAppByPrefix(appCandidate)
+                    ?: return RouteResult.NotHandled
+                val remainingGoal = if (prefixMatch.remainingCommand.isEmpty()) {
+                    rest
+                } else {
+                    "${prefixMatch.remainingCommand} and $rest".trim()
+                }
+                if (remainingGoal.isEmpty()) {
+                    return RouteResult.Handled("Opened ${prefixMatch.appName}.")
+                }
+                delay(APP_LAUNCH_SETTLE_MS)
+                return RouteResult.PreExecutedAndContinue(
+                    completedAction = "Opened ${prefixMatch.appName} locally",
+                    remainingGoal = remainingGoal
+                )
+            }
+        }
+
+        val openMatch = OPEN_APP_REGEX.matchEntire(trimmed) ?: return RouteResult.NotHandled
         val afterOpen = openMatch.groupValues[1].trim()
         if (afterOpen.isEmpty()) {
             return RouteResult.NotHandled
@@ -1580,22 +1603,48 @@ class LocalCommandRouter {
         }
 
         private fun parseScrollCount(rawToken: String): Int? {
-            return when (rawToken.trim().lowercase()) {
-                "two" -> 2
-                "three" -> 3
-                "four" -> 4
-                "five" -> 5
-                "six" -> 6
-                "seven" -> 7
-                "eight" -> 8
-                "nine" -> 9
-                "ten" -> 10
-                else -> rawToken.toIntOrNull()?.takeIf { it in 2..10 }
+            return MultilingualNormalizer.parseCardinalNumber(rawToken)?.takeIf { it in 2..10 }
+        }
+
+        /**
+         * Returns true when [rawCommand] matches an offline Back navigation phrase across English/Hinglish/Hindi.
+         */
+        fun isBackCommand(rawCommand: String): Boolean {
+            val lower = normalizeCommandText(rawCommand)
+                .lowercase()
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            return lower in BACK_PHRASES
+        }
+
+        /**
+         * Extracts the app name from `"open <app>"`, `"<app> kholo"`, `"<app> open karo"`, `"<app> खोलो"`.
+         */
+        fun parseOpenAppTarget(rawCommand: String): String? {
+            val trimmed = normalizeCommandText(rawCommand).trim()
+            if (trimmed.isEmpty()) return null
+            val match = OPEN_APP_REGEX.matchEntire(trimmed)
+                ?: OPEN_APP_SUFFIX_REGEX.matchEntire(trimmed)
+                ?: return null
+            return match.groupValues[1].trim().ifEmpty { null }
+        }
+
+        /**
+         * Parses single-step English, Hinglish, and Hindi scroll commands into `"up"` or `"down"`.
+         */
+        fun parseSingleScrollDirection(lower: String): String? {
+            return when (lower.trim()) {
+                "scroll down", "niche scroll karo", "neeche scroll karo", "niche karo",
+                "neeche karo", "niche jao", "neeche jao",
+                "नीचे स्क्रॉल करो", "नीचे करो", "नीचे जाओ" -> "down"
+                "scroll up", "upar scroll karo", "upar karo", "upar jao",
+                "ऊपर स्क्रॉल करो", "ऊपर करो", "ऊपर जाओ" -> "up"
+                else -> null
             }
         }
 
         /**
-         * Parses shorthand multi-scroll (`"(scroll )?(up|down) <N> times"`) and top-scroll aliases.
+         * Parses shorthand multi-scroll (`"(scroll )?(up|down) <N> times"`, Hinglish/Hindi `"niche teen baar scroll karo"`) and top-scroll aliases.
          */
         fun parseScrollCommand(rawCommand: String): Pair<String, Int>? {
             val lower = normalizeCommandText(rawCommand)
@@ -1607,10 +1656,18 @@ class LocalCommandRouter {
             if (lower in GO_TO_TOP_PHRASES) {
                 return "up" to GO_TO_TOP_SCROLL_COUNT
             }
-            val match = MULTI_SCROLL_REGEX.matchEntire(lower) ?: return null
-            val direction = match.groupValues[1].lowercase()
-            val count = parseScrollCount(match.groupValues[2]) ?: return null
-            return direction to count
+            MULTI_SCROLL_REGEX.matchEntire(lower)?.let { match ->
+                val direction = match.groupValues[1].lowercase()
+                val count = parseScrollCount(match.groupValues[2]) ?: return null
+                return direction to count
+            }
+            MULTI_SCROLL_HINGLISH_REGEX.matchEntire(lower)?.let { match ->
+                val dirWord = match.groupValues[1].lowercase()
+                val direction = if (dirWord == "upar" || dirWord == "ऊपर") "up" else "down"
+                val count = parseScrollCount(match.groupValues[2]) ?: return null
+                return direction to count
+            }
+            return null
         }
 
         /**
@@ -1632,10 +1689,14 @@ class LocalCommandRouter {
             "take screenshot",
             "take a screenshot",
             "screenshot",
-            "capture screenshot"
+            "capture screenshot",
+            "screenshot lo",
+            "screenshot le lo",
+            "स्क्रीनशॉट लो",
+            "स्क्रीनशॉट ले लो"
         )
         private val SCREENSHOT_COMPOUND_SHARE_REGEX = Regex(
-            "(?:\\bshare\\b|\\bsend\\b|\\bto\\s+|\\bbhej\\b|\\bbhejo\\b)",
+            "(?:\\bshare\\b|\\bsend\\b|\\bto\\s+|\\bbhej\\b|\\bbhejo\\b|\\bko\\b|भेज|भेजो|शेयर|को\\s+)",
             RegexOption.IGNORE_CASE
         )
 
@@ -1654,23 +1715,50 @@ class LocalCommandRouter {
         }
 
         /**
-         * Parses calling commands and detects `"on speaker"` / `"with speaker"` suffix.
+         * Parses calling commands (English, Hinglish, Hindi) and detects speakerphone & phone-app phrases.
          */
         fun parseCallCommand(rawCommand: String): ParsedCallCommand? {
-            val cleaned = normalizeCommandText(rawCommand)
-                .trimEnd('.', '?', '!', ',')
+            var cleaned = normalizeCommandText(rawCommand)
+                .trimEnd('.', '?', '!', ',', '।')
                 .replace(Regex("\\s+"), " ")
                 .trim()
             if (cleaned.isEmpty()) return null
 
-            val match = CALL_NAME_REGEX.matchEntire(cleaned) ?: return null
-            var target = match.groupValues[1]
-                .trim()
-                .trimEnd('.', '?', '!', ',')
-                .trim()
             var hasSpeaker = false
             while (true) {
+                val before = cleaned
+                if (SPEAKER_PREFIX_REGEX.containsMatchIn(cleaned)) {
+                    hasSpeaker = true
+                    cleaned = SPEAKER_PREFIX_REGEX.replaceFirst(cleaned, "").trim()
+                }
+                if (SPEAKER_SUFFIX_REGEX.containsMatchIn(cleaned)) {
+                    hasSpeaker = true
+                    cleaned = SPEAKER_SUFFIX_REGEX.replace(cleaned, "").trim()
+                }
+                if (PHONE_APP_SUFFIX_REGEX.containsMatchIn(cleaned)) {
+                    cleaned = PHONE_APP_SUFFIX_REGEX.replace(cleaned, "").trim()
+                }
+                if (cleaned == before) break
+            }
+
+            val enMatch = CALL_NAME_REGEX.matchEntire(cleaned)
+            val hiMatch = if (enMatch == null) CALL_HINGLISH_REGEX.matchEntire(cleaned) else null
+            var target = (enMatch?.groupValues?.getOrNull(1) ?: hiMatch?.groupValues?.getOrNull(1))
+                ?.trim()
+                ?.trimEnd('.', '?', '!', ',', '।')
+                ?.trim()
+                ?: return null
+
+            if (hiMatch != null && hiMatch.groupValues.getOrNull(2).orEmpty().isNotBlank()) {
+                hasSpeaker = true
+            }
+
+            while (true) {
                 val before = target
+                if (SPEAKER_PREFIX_REGEX.containsMatchIn(target)) {
+                    hasSpeaker = true
+                    target = SPEAKER_PREFIX_REGEX.replaceFirst(target, "").trim()
+                }
                 if (SPEAKER_SUFFIX_REGEX.containsMatchIn(target)) {
                     hasSpeaker = true
                     target = SPEAKER_SUFFIX_REGEX.replace(target, "").trim()
@@ -1712,7 +1800,11 @@ class LocalCommandRouter {
             "go to top",
             "go to the top",
             "scroll to top",
-            "scroll to the top"
+            "scroll to the top",
+            "sabse upar jao",
+            "sabse upar",
+            "सबसे ऊपर जाओ",
+            "सबसे ऊपर"
         )
 
         private val OPEN_DIALER_PHRASES = setOf(
@@ -1720,30 +1812,50 @@ class LocalCommandRouter {
             "dialer",
             "dialer number",
             "open dialer",
-            "open phone dialer"
+            "open phone dialer",
+            "number dial karo",
+            "dialer kholo",
+            "फोन डायल करो",
+            "नंबर डायल करो",
+            "डायलर खोलो"
         )
 
         private val SWIPE_LEFT_PHRASES = setOf(
             "swipe left",
             "next photo",
-            "next picture"
+            "next picture",
+            "agla photo",
+            "aage swipe karo",
+            "left swipe karo",
+            "अगला फोटो",
+            "आगे स्वाइप करो"
         )
         private val SWIPE_RIGHT_PHRASES = setOf(
             "swipe right",
             "previous photo",
-            "previous picture"
+            "previous picture",
+            "pichla photo",
+            "piche swipe karo",
+            "peeche swipe karo",
+            "right swipe karo",
+            "पिछला फोटो",
+            "पीछे स्वाइप करो"
         )
         private val MULTI_SCROLL_REGEX = Regex(
             "^(?:scroll\\s+)?(up|down)\\s+(10|[2-9]|two|three|four|five|six|seven|eight|nine|ten)\\s+times?$",
             RegexOption.IGNORE_CASE
         )
+        private val MULTI_SCROLL_HINGLISH_REGEX = Regex(
+            "^(niche|neeche|upar|नीचे|ऊपर)\\s+(\\S+)\\s+(?:baar|bar|बार)(?:\\s+(?:scroll|स्क्रॉल)?\\s*(?:karo|करो)?)?$",
+            RegexOption.IGNORE_CASE
+        )
 
         private val NOTIFICATION_WORD_REGEX = Regex(
-            "\\bnotifications?\\b",
+            "(?:\\bnotifications?\\b|नोटिफिकेशन्स?|नोटिफिकेशन)",
             RegexOption.IGNORE_CASE
         )
         private val NOTIFICATION_ACTION_REGEX = Regex(
-            "\\b(read|check|show|any|what|tell)\\b",
+            "(?:\\b(?:read|check|show|any|what|tell|padho|sunao|koi|hai|batao|dikhao)\\b|पढ़ो|सुनाओ|कोई|है|बताओ|दिखाओ)",
             RegexOption.IGNORE_CASE
         )
 
@@ -1790,7 +1902,7 @@ class LocalCommandRouter {
         )
 
         private fun isStorageQuery(lower: String): Boolean {
-            if (lower.contains("storage")) {
+            if (lower.contains("storage") || lower.contains("स्टोरेज")) {
                 return true
             }
             if (!lower.contains("space")) {
@@ -1802,7 +1914,9 @@ class LocalCommandRouter {
         fun isCacheableReadOnlyQuery(command: String): Boolean {
             val lower = command.trim().lowercase()
             if (lower.isEmpty()) return false
-            if (lower.contains(" and ") || lower.contains(" then ")) return false
+            if (lower.contains(" and ") || lower.contains(" then ") || lower.contains(" aur ") || lower.contains(" और ")) {
+                return false
+            }
             if (isStorageQuery(lower)) return false
             if (isScreenSummaryCommand(lower) || isDocumentVaultQuery(lower)) return false
             return READ_ONLY_QUERY_REGEX.containsMatchIn(lower)
@@ -1827,11 +1941,19 @@ class LocalCommandRouter {
                 ?.let { parseOverlayNumberToken(it) }
                 ?.let { return LocalOverlayOrGestureAction.LongPressNumber(it) }
 
+            HINGLISH_LONG_PRESS_NUMBER_REGEX.matchEntire(lower)?.groupValues?.getOrNull(1)
+                ?.let { parseOverlayNumberToken(it) }
+                ?.let { return LocalOverlayOrGestureAction.LongPressNumber(it) }
+
             DOUBLE_TAP_NUMBER_REGEX.matchEntire(lower)?.groupValues?.getOrNull(1)
                 ?.let { parseOverlayNumberToken(it) }
                 ?.let { return LocalOverlayOrGestureAction.DoubleTapNumber(it) }
 
             TAP_NUMBER_REGEX.matchEntire(lower)?.groupValues?.getOrNull(1)
+                ?.let { parseOverlayNumberToken(it) }
+                ?.let { return LocalOverlayOrGestureAction.TapNumber(it) }
+
+            HINGLISH_TAP_NUMBER_REGEX.matchEntire(lower)?.groupValues?.getOrNull(1)
                 ?.let { parseOverlayNumberToken(it) }
                 ?.let { return LocalOverlayOrGestureAction.TapNumber(it) }
 
@@ -1843,7 +1965,7 @@ class LocalCommandRouter {
                 "to", "too" -> 2
                 "for" -> 4
                 "won" -> 1
-                else -> token.trim().toIntOrNull()?.takeIf { it > 0 }
+                else -> MultilingualNormalizer.parseCardinalNumber(token)?.takeIf { it > 0 }
             }
         }
 
@@ -1885,7 +2007,8 @@ class LocalCommandRouter {
         )
 
         private val STORAGE_SPACE_QUALIFIERS = setOf(
-            "how much", "remaining", "free", "left", "filled", "used"
+            "how much", "remaining", "free", "left", "filled", "used",
+            "kitna", "kitni", "bacha", "bachi", "कितना", "कितनी", "बचा", "बची"
         )
         private val LEADING_TO_REGEX = Regex("^to\\s+", RegexOption.IGNORE_CASE)
         private val READ_ONLY_QUERY_REGEX = Regex(
@@ -1915,21 +2038,37 @@ class LocalCommandRouter {
         private val TIMER_REGEX = Regex(
             "^(?:set\\s+(?:a\\s+)?timer(?:\\s+for)?|timer(?:\\s+for)?)\\s+(\\d+)\\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)$"
         )
+        private val SPEAKER_PREFIX_REGEX = Regex(
+            "^(?:(?:on|with)\\s+speaker|speaker\\s+(?:par|pe|on)|loudspeaker(?:\\s+(?:par|pe))?|स्पीकर\\s+पर)\\s+",
+            RegexOption.IGNORE_CASE
+        )
         private val SPEAKER_SUFFIX_REGEX = Regex(
-            "\\s+(?:on|with)\\s+speaker$",
+            "\\s+(?:(?:on|with)\\s+speaker|speaker\\s+(?:par|pe|on)|on\\s+loudspeaker|loudspeaker(?:\\s+(?:par|pe))?|स्पीकर\\s+पर)$",
             RegexOption.IGNORE_CASE
         )
         private val PHONE_APP_SUFFIX_REGEX = Regex(
             "\\s+(?:using|on|via|by)\\s+(?:the\\s+)?phone$",
             RegexOption.IGNORE_CASE
         )
-        private val NON_ALPHANUMERIC_CONTACT_REGEX = Regex("[^\\p{L}\\p{Nd}\\s]")
+        private val NON_ALPHANUMERIC_CONTACT_REGEX = Regex("[^\\p{L}\\p{Nd}\\p{M}\\s]")
         private val DIAL_NUMBER_ONLY_REGEX = Regex("^[+\\d][\\d\\s\\-()]{2,}$")
         private val CALL_NAME_REGEX = Regex(
             "^(?:call|dial|make\\s+(?:a\\s+)?call\\s+to|call\\s+to|phone|ring)\\s+(.+)$",
             RegexOption.IGNORE_CASE
         )
+        private val CALL_HINGLISH_REGEX = Regex(
+            "^(.+?)\\s+(?:ko|को)\\s+(?:(speaker\\s+(?:par|pe|on)|on\\s+speaker|loudspeaker(?:\\s+(?:par|pe))?|स्पीकर\\s+पर)\\s+)?(?:call\\s+(?:karo|lagao)|phone\\s+(?:lagao|karo)|कॉल\\s+(?:करो|लगाओ)|फोन\\s+(?:लगाओ|करो))$",
+            RegexOption.IGNORE_CASE
+        )
         private val OPEN_APP_REGEX = Regex("^(?:open|launch)\\s+(.+)$", RegexOption.IGNORE_CASE)
+        private val OPEN_APP_SUFFIX_REGEX = Regex(
+            "^(.+?)\\s+(?:open\\s+karo|chalu\\s+karo|kholo|खोलो)$",
+            RegexOption.IGNORE_CASE
+        )
+        private val OPEN_APP_HINGLISH_MULTI_REGEX = Regex(
+            "^(.+?)\\s+(?:open\\s+karo|chalu\\s+karo|kholo|खोलो)\\s+(?:aur|and|then|और)\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        )
         private val TAP_REGEX = Regex("^(?:tap|click|press)\\s+(.+)$", RegexOption.IGNORE_CASE)
         private val TYPE_REGEX = Regex("^(?:type|write)\\s+(.+)$", RegexOption.IGNORE_CASE)
 
@@ -1937,14 +2076,21 @@ class LocalCommandRouter {
             "back",
             "go back",
             "navigate back",
-            "previous screen"
+            "previous screen",
+            "wapas jao",
+            "piche jao",
+            "peeche jao",
+            "back jao",
+            "back karo",
+            "वापस जाओ",
+            "पीछे जाओ"
         )
 
         private val HOME_REGEX = Regex(
-            "^(?:(?:i\\s+want\\s+you\\s+to\\s+|please\\s+)?(?:go|go\\s+back|return|take\\s+me|back|exit)\\s+to\\s+(?:my\\s+|the\\s+)?(?:(?:mobile|phone|device)\\s+)?home(?:\\s+screen)?|go\\s+home|home|home\\s+screen|mobile\\s+home\\s+screen|device\\s+home)$"
+            "^(?:(?:i\\s+want\\s+you\\s+to\\s+|please\\s+)?(?:go|go\\s+back|return|take\\s+me|back|exit)\\s+to\\s+(?:my\\s+|the\\s+)?(?:(?:mobile|phone|device)\\s+)?home(?:\\s+screen)?|go\\s+home|home|home\\s+screen|mobile\\s+home\\s+screen|device\\s+home|home\\s+(?:screen\\s+)?(?:par|pe)\\s+jao|होम\\s+(?:स्क्रीन\\s+)?पर\\s+जाओ)$"
         )
 
-        private val TRAILING_PUNCTUATION_REGEX = Regex("[.,?!]+$")
+        private val TRAILING_PUNCTUATION_REGEX = Regex("[.,?!।]+$")
 
         private val CLOSE_APP_REGEX = Regex("^(?:close|exit|minimize|leave)\\s+(?:the\\s+)?(.+)$")
 
@@ -1968,22 +2114,43 @@ class LocalCommandRouter {
             "label the screen",
             "show clickable items",
             "show number overlay",
-            "show numbers overlay"
+            "show numbers overlay",
+            "numbers dikhao",
+            "number dikhao",
+            "screen par number lagao",
+            "नंबर दिखाओ",
+            "स्क्रीन पर नंबर लगाओ"
         )
         private val HIDE_NUMBERS_PHRASES = setOf(
             "hide numbers",
             "remove numbers",
             "clear numbers",
-            "close numbers"
+            "close numbers",
+            "numbers hatao",
+            "number hatao",
+            "number band karo",
+            "numbers band karo",
+            "नंबर हटाओ",
+            "नंबर बंद करो"
         )
-        private val ZOOM_IN_PHRASES = setOf("zoom in", "pinch out")
-        private val ZOOM_OUT_PHRASES = setOf("zoom out", "pinch in")
+        private val ZOOM_IN_PHRASES = setOf(
+            "zoom in", "pinch out", "zoom in karo", "bada karo", "ज़ूम इन करो", "बड़ा करो"
+        )
+        private val ZOOM_OUT_PHRASES = setOf(
+            "zoom out", "pinch in", "zoom out karo", "chhota karo", "chota karo", "ज़ूम आउट करो", "छोटा करो"
+        )
 
         private val TAP_NUMBER_REGEX = Regex(
             "^(?:click|tap|open|select|number)\\s+(?:on\\s+)?(?:number\\s+)?(\\d+|to|too|for|won)$"
         )
+        private val HINGLISH_TAP_NUMBER_REGEX = Regex(
+            "^(?:(?:number|नंबर)\\s+)?(\\S+)\\s+(?:par\\s+(?:click|tap)\\s+karo|(?:click|tap)\\s+karo|dabao|kholo|दबाओ|खोलो|पर\\s+(?:क्लिक|टैप)\\s+करो)$"
+        )
         private val LONG_PRESS_NUMBER_REGEX = Regex(
             "^(?:long\\s+press|long-press|hold|press\\s+and\\s+hold)\\s+(?:on\\s+)?(?:number\\s+)?(\\d+|to|too|for|won)$"
+        )
+        private val HINGLISH_LONG_PRESS_NUMBER_REGEX = Regex(
+            "^(?:(?:number|नंबर)\\s+)?(\\S+)\\s+(?:ko|को)\\s+(?:long\\s+press\\s+karo|hold\\s+karo|लॉन्ग\\s+प्रेस\\s+करो|होल्ड\\s+करो)$"
         )
         private val DOUBLE_TAP_NUMBER_REGEX = Regex(
             "^(?:double\\s+tap|double\\s+click|double-tap|double-click)\\s+(?:on\\s+)?(?:number\\s+)?(\\d+|to|too|for|won)$"

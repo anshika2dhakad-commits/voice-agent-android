@@ -81,7 +81,7 @@ object SafetyGuard {
     )
 
     private val ALWAYS_CONFIRM_REGEX: Regex = Regex(
-        "\\b(?:pay|transfer|upi|uninstall|reset|format|place\\s+order|checkout)\\b",
+        "\\b(?:pay|paise\\s*bhej\\w*|rupaye?\\s*bhej\\w*|transfer|upi|uninstall|reset|format|place\\s+order|checkout)\\b|पैसे\\s*भेज\\S*|यूपीआई|अनइंस्टॉल|रीसेट",
         RegexOption.IGNORE_CASE
     )
 
@@ -222,7 +222,9 @@ object SafetyGuard {
         if (cleanLabel.isEmpty() || !isSensitiveAction(cleanLabel)) {
             return false
         }
-        if (ALWAYS_CONFIRM_REGEX.containsMatchIn(cleanLabel)) {
+        if (ALWAYS_CONFIRM_REGEX.containsMatchIn(cleanLabel) ||
+            ALWAYS_CONFIRM_REGEX.containsMatchIn(userCommand)
+        ) {
             return true
         }
         if (mode == GuardrailMode.STRICT) {
@@ -255,7 +257,7 @@ object SafetyGuard {
     private fun isBalancedExplicitAuthorization(actionLabel: String, userCommand: String): Boolean {
         val normalizedCmd = userCommand.trim()
             .lowercase()
-            .replace(Regex("[.,?!'\":;]+"), " ")
+            .replace(Regex("[.,?!'\":;।]+"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
         if (normalizedCmd.isEmpty()) {
@@ -270,7 +272,7 @@ object SafetyGuard {
         }
 
         if ("send" in labelVerbs) {
-            val authorizedSend = Regex("\\b(?:send|share)\\b").containsMatchIn(normalizedCmd) ||
+            val authorizedSend = Regex("\\b(?:send|share|bhejo|bhej)\\b").containsMatchIn(normalizedCmd) ||
                 SEND_AUTH_TOKENS.any { token -> normalizedCmd.contains(token) }
             if (authorizedSend) return true
         }
@@ -314,7 +316,13 @@ object SafetyGuard {
         "tap on send",
         "share it",
         "share ",
-        "message "
+        "message ",
+        "bhejo",
+        "bhej do",
+        "send karo",
+        "share karo",
+        "भेजो",
+        "भेज दो"
     )
 
     private val DELETE_AUTH_PHRASES = listOf(
@@ -323,7 +331,12 @@ object SafetyGuard {
         "click delete",
         "tap delete",
         "click on delete",
-        "tap on delete"
+        "tap on delete",
+        "delete karo",
+        "hata do",
+        "mita do",
+        "डिलीट करो",
+        "हटा दो"
     )
 
     private val SAVE_AUTH_PHRASES = listOf(
@@ -331,7 +344,9 @@ object SafetyGuard {
         "click save",
         "tap save",
         "click on save",
-        "tap on save"
+        "tap on save",
+        "save karo",
+        "सेव करो"
     )
 
     /**

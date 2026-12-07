@@ -75,7 +75,9 @@ import com.voiceagent.app.notifications.AgentNotificationListener
 import com.voiceagent.app.safety.SafetyGuard
 import com.voiceagent.app.utils.FileLogger
 import com.voiceagent.app.voice.FloatingOverlayService
+import com.voiceagent.app.voice.SpeechLanguageMode
 import com.voiceagent.app.voice.VoiceManager
+import com.voiceagent.app.voice.VoiceOption
 import com.voiceagent.app.voice.WakeModelState
 import com.voiceagent.app.voice.WakeWordManager
 import kotlinx.coroutines.Dispatchers
@@ -212,9 +214,14 @@ private fun VoiceAgentScreen(agentController: AgentController) {
     var guardrailMode by remember {
         mutableStateOf(SafetyGuard.getGuardrailMode(context))
     }
-    var selectedVoiceName by remember { mutableStateOf(VoiceManager.getSavedVoiceName(context)) }
-    var selectedSlotId by remember { mutableStateOf("") }
-    var voiceMenuExpanded by remember { mutableStateOf(false) }
+    var selectedEnVoiceName by remember { mutableStateOf(VoiceManager.getSavedEnglishVoiceName(context)) }
+    var selectedEnSlotId by remember { mutableStateOf("") }
+    var enVoiceMenuExpanded by remember { mutableStateOf(false) }
+    var selectedHiVoiceName by remember { mutableStateOf(VoiceManager.getSavedHindiVoiceName(context)) }
+    var selectedHiSlotId by remember { mutableStateOf("") }
+    var hiVoiceMenuExpanded by remember { mutableStateOf(false) }
+    var speechLanguageMode by remember { mutableStateOf(VoiceManager.getSpeechLanguageMode(context)) }
+    var speechLanguageMenuExpanded by remember { mutableStateOf(false) }
     var voiceStatusMessage by remember { mutableStateOf("") }
     var commandText by remember { mutableStateOf("") }
     var replyText by remember { mutableStateOf("") }
@@ -460,86 +467,113 @@ private fun VoiceAgentScreen(agentController: AgentController) {
             )
         }
 
-        val selectedVoiceOption = availableVoices.firstOrNull { it.id == selectedSlotId }
-            ?: availableVoices.firstOrNull { it.name.isNotEmpty() && it.name == selectedVoiceName }
-            ?: availableVoices.firstOrNull()
+        val enVoices = availableVoices.filter { it.localeTag == VoiceManager.LOCALE_EN_IN }
+        val hiVoices = availableVoices.filter { it.localeTag == VoiceManager.LOCALE_HI_IN }
+        val selectedEnOption = enVoices.firstOrNull { it.id == selectedEnSlotId }
+            ?: enVoices.firstOrNull { it.name.isNotEmpty() && it.name == selectedEnVoiceName }
+            ?: enVoices.firstOrNull { it.isInstalled }
+            ?: enVoices.firstOrNull()
+        val selectedHiOption = hiVoices.firstOrNull { it.id == selectedHiSlotId }
+            ?: hiVoices.firstOrNull { it.name.isNotEmpty() && it.name == selectedHiVoiceName }
+            ?: hiVoices.firstOrNull { it.isInstalled }
+            ?: hiVoices.firstOrNull()
         val hasMissingVoices = availableVoices.any { !it.isInstalled }
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                text = "Assistant Voice",
+                text = "Speech Language",
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(modifier = Modifier.weight(1f)) {
-                    OutlinedButton(
-                        onClick = {
-                            if (availableVoices.isEmpty()) {
-                                voiceManager.getAvailableVoices()
+            Box(modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { speechLanguageMenuExpanded = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(text = speechLanguageMode.label, maxLines = 1)
+                }
+                DropdownMenu(
+                    expanded = speechLanguageMenuExpanded,
+                    onDismissRequest = { speechLanguageMenuExpanded = false }
+                ) {
+                    SpeechLanguageMode.entries.forEach { mode ->
+                        DropdownMenuItem(
+                            text = { Text(mode.label) },
+                            onClick = {
+                                speechLanguageMenuExpanded = false
+                                speechLanguageMode = mode
+                                VoiceManager.setSpeechLanguageMode(context, mode)
+                                FloatingOverlayService.refreshVoice(context)
                             }
-                            voiceMenuExpanded = true
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = selectedVoiceOption?.label ?: "Loading voices...",
-                            maxLines = 1
                         )
                     }
-                    DropdownMenu(
-                        expanded = voiceMenuExpanded,
-                        onDismissRequest = { voiceMenuExpanded = false }
-                    ) {
-                        if (availableVoices.isEmpty()) {
-                            DropdownMenuItem(
-                                text = { Text("Loading Google TTS voices...") },
-                                onClick = { voiceMenuExpanded = false }
-                            )
-                        } else {
-                            availableVoices.forEach { option ->
-                                DropdownMenuItem(
-                                    text = { Text(option.label) },
-                                    onClick = {
-                                        voiceMenuExpanded = false
-                                        selectedSlotId = option.id
-                                        if (option.isInstalled && option.name.isNotEmpty()) {
-                                            selectedVoiceName = option.name
-                                            voiceStatusMessage = ""
-                                            voiceManager.setVoiceByName(option.name)
-                                            FloatingOverlayService.refreshVoice(context)
-                                        } else {
-                                            voiceStatusMessage =
-                                                "${option.label} requires Google TTS voice data. Tap 'Download Indian / Hindi Voices' below."
-                                        }
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-                Button(
-                    onClick = {
-                        val option = selectedVoiceOption
-                        if (option != null && voiceManager.previewVoice(option)) {
-                            selectedVoiceName = option.name
-                            voiceStatusMessage = ""
-                            FloatingOverlayService.refreshVoice(context)
-                        } else {
-                            voiceStatusMessage =
-                                "This voice pack isn't downloaded yet. Tap 'Download Indian / Hindi Voices' below."
-                        }
-                    }
-                ) {
-                    Text(text = "Preview")
                 }
             }
 
+            DualLocaleVoicePickerRow(
+                title = "English Voice (en-IN)",
+                options = enVoices,
+                selectedOption = selectedEnOption,
+                expanded = enVoiceMenuExpanded,
+                onExpandedChange = { enVoiceMenuExpanded = it },
+                onRefreshVoices = { voiceManager.getAvailableVoices() },
+                onSelectOption = { option ->
+                    selectedEnSlotId = option.id
+                    if (option.isInstalled && option.name.isNotEmpty()) {
+                        selectedEnVoiceName = option.name
+                        voiceStatusMessage = ""
+                        voiceManager.setEnglishVoiceByName(option.name)
+                        FloatingOverlayService.refreshVoice(context)
+                    } else {
+                        voiceStatusMessage =
+                            "${option.label} requires Google TTS voice data. Tap 'Download Indian / Hindi Voices' below."
+                    }
+                },
+                onPreview = { option ->
+                    if (option != null && voiceManager.previewVoice(option)) {
+                        selectedEnVoiceName = option.name
+                        voiceStatusMessage = ""
+                        FloatingOverlayService.refreshVoice(context)
+                    } else {
+                        voiceStatusMessage =
+                            "This voice pack isn't downloaded yet. Tap 'Download Indian / Hindi Voices' below."
+                    }
+                }
+            )
+
+            DualLocaleVoicePickerRow(
+                title = "Hindi Voice (hi-IN • Auto-switches on Hindi)",
+                options = hiVoices,
+                selectedOption = selectedHiOption,
+                expanded = hiVoiceMenuExpanded,
+                onExpandedChange = { hiVoiceMenuExpanded = it },
+                onRefreshVoices = { voiceManager.getAvailableVoices() },
+                onSelectOption = { option ->
+                    selectedHiSlotId = option.id
+                    if (option.isInstalled && option.name.isNotEmpty()) {
+                        selectedHiVoiceName = option.name
+                        voiceStatusMessage = ""
+                        voiceManager.setHindiVoiceByName(option.name)
+                        FloatingOverlayService.refreshVoice(context)
+                    } else {
+                        voiceStatusMessage =
+                            "${option.label} requires Google TTS voice data. Tap 'Download Indian / Hindi Voices' below."
+                    }
+                },
+                onPreview = { option ->
+                    if (option != null && voiceManager.previewVoice(option)) {
+                        selectedHiVoiceName = option.name
+                        voiceStatusMessage = ""
+                        FloatingOverlayService.refreshVoice(context)
+                    } else {
+                        voiceStatusMessage =
+                            "This voice pack isn't downloaded yet. Tap 'Download Indian / Hindi Voices' below."
+                    }
+                }
+            )
+
             Text(
-                text = ttsStatusSummary,
+                text = "$ttsStatusSummary • Auto-switches to Hindi voice for Devanagari text",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1684,6 +1718,72 @@ private fun cleanupLeftoverOfflineModels(context: Context) {
     if (freedBytes > 0L) {
         val freedMb = freedBytes / (1024.0 * 1024.0)
         FileLogger.i(TAG, String.format(java.util.Locale.US, "Cleaned leftover offline models: freed %.1f MB", freedMb))
+    }
+}
+
+@Composable
+private fun DualLocaleVoicePickerRow(
+    title: String,
+    options: List<VoiceOption>,
+    selectedOption: VoiceOption?,
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    onRefreshVoices: () -> Unit,
+    onSelectOption: (VoiceOption) -> Unit,
+    onPreview: (VoiceOption?) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Medium
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(modifier = Modifier.weight(1f)) {
+                OutlinedButton(
+                    onClick = {
+                        if (options.isEmpty()) {
+                            onRefreshVoices()
+                        }
+                        onExpandedChange(true)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = selectedOption?.label ?: "Loading voices...",
+                        maxLines = 1
+                    )
+                }
+                DropdownMenu(
+                    expanded = expanded,
+                    onDismissRequest = { onExpandedChange(false) }
+                ) {
+                    if (options.isEmpty()) {
+                        DropdownMenuItem(
+                            text = { Text("Loading Google TTS voices...") },
+                            onClick = { onExpandedChange(false) }
+                        )
+                    } else {
+                        options.forEach { option ->
+                            DropdownMenuItem(
+                                text = { Text(option.label) },
+                                onClick = {
+                                    onExpandedChange(false)
+                                    onSelectOption(option)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+            Button(onClick = { onPreview(selectedOption) }) {
+                Text(text = "Play")
+            }
+        }
     }
 }
 
